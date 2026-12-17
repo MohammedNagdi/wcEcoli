@@ -365,7 +365,7 @@ def wait_running(hub, revision):
     raise ReleaseError("Could not confirm the deployed runtime revision before the deadline")
 
 
-def hosted_contract(revision, manifest, reference_sha):
+def hosted_contract(revision, manifest, reference_sha, *, assistant):
     status = request_status(f"{HUB}/spaces/{SPACE}/resolve/{revision}/README.md")
     require(status in {401, 403, 404}, "Anonymous source access could not be confirmed as denied")
     with urlopen(f"{ORIGIN}/api/health", timeout=20) as response:
@@ -374,17 +374,18 @@ def hosted_contract(revision, manifest, reference_sha):
         capabilities = json.load(response)
     expected = {
         "schema_version": "explorer-capabilities-v1", "mode": "explorer", "read_only": True,
-        "execution": False, "shared_persistence": False, "assistant": True, "training": False,
+        "execution": False, "shared_persistence": False, "assistant": assistant, "training": False,
         "browser_drafts": True, "references_available": True,
         "campaign_sha256": manifest["campaign_sha256"], "reference_sha256": reference_sha,
         "model_sha256": manifest["provenance"]["prepared_model_sha256"],
         "source_sha256": manifest["provenance"]["simulation_source_sha256"],
         "molecular_views": ["mRNA", "protein", "reaction_flux", "exchange_flux"],
     }
-    if health != {"status": "ok", "read_only": True, "scope": "full", "synthetic": False} or any(
-        capabilities.get(key) != value for key, value in expected.items()
-    ):
-        raise Regression("Hosted health or capabilities differ from the verified Dataset")
+    if health != {"status": "ok", "read_only": True, "scope": "full", "synthetic": False}:
+        raise Regression("Hosted health differs from the verified Dataset")
+    mismatches = [key for key, value in expected.items() if capabilities.get(key) != value]
+    if mismatches:
+        raise Regression("Hosted capability mismatch: " + ", ".join(mismatches))
     for path in ("/api/jobs", "/api/experiments", "/api/assistant"):
         # An empty body cannot specify a simulation or a valid shared write.
         status = request_status(ORIGIN + path, data=b"{}")
@@ -394,7 +395,7 @@ def hosted_contract(revision, manifest, reference_sha):
             raise ReleaseError("Hosted mutation check could not establish a result")
 
 
-def hosted_acceptance(hub, revision, dataset, work):
+def hosted_acceptance(hub, revision, dataset, work, *, assistant):
     manifest_path = hub.dataset_file("manifest.json")
     require(portable.host.sha(manifest_path) == dataset["manifest_sha256"], "Dataset manifest digest differs")
     manifest = json.loads(manifest_path.read_text())
@@ -403,11 +404,11 @@ def hosted_acceptance(hub, revision, dataset, work):
     require(portable.host.sha(references) == reference_sha, "Dataset references digest differs")
     wait_running(hub, revision)
     try:
-        hosted_contract(revision, manifest, reference_sha)
+        hosted_contract(revision, manifest, reference_sha, assistant=assistant)
     except Regression:
         # Confirm a deterministic application regression with the same running revision.
         wait_running(hub, revision)
-        hosted_contract(revision, manifest, reference_sha)
+        hosted_contract(revision, manifest, reference_sha, assistant=assistant)
     # Browser or network instability alone is not evidence for automatic rollback.
     env = {key: os.environ[key] for key in ("PATH", "HOME", "CI", "LANG") if key in os.environ}
     env.update(EXPLORER_HOSTED_REFERENCES=str(references), EXPLORER_HOSTED_OUTPUT=str(work / "browser"))
@@ -426,8 +427,11 @@ def deploy_release(hub, plan, digest, bundle, before, journal, accept, head_chec
         hub.settings()[0] == parent and portable.fingerprint(hub.inventory(parent)) == plan["before_sha256"],
         "Reviewed Space parent or inventory drifted",
     )
+    # Baseline and rollback serve the same reviewed files, possibly from before
+    # the assistant was introduced. Never infer expectations from the live response.
+    baseline_assistant = "hf_export/explorer_assistant.py" in before
     if plan["no_update_required"]:
-        count = accept(parent)
+        count = accept(parent, assistant=baseline_assistant)
         require(
             hub.settings()[0] == parent and portable.fingerprint(hub.inventory(parent)) == plan["before_sha256"],
             "Space changed during rehearsal",
@@ -436,7 +440,7 @@ def deploy_release(hub, plan, digest, bundle, before, journal, accept, head_chec
         return
 
     # Verify the baseline is healthy before attributing any failure to the release.
-    accept(parent)
+    accept(parent, assistant=baseline_assistant)
     head_check()
     changes = plan["forward"]["add"] + plan["forward"]["replace"]
     forward = guarded_commit(
@@ -446,7 +450,7 @@ def deploy_release(hub, plan, digest, bundle, before, journal, accept, head_chec
     )
     journal("forward_uploaded", forward_revision=forward)
     try:
-        count = accept(forward)
+        count = accept(forward, assistant=True)
     except Regression:
         require(hub.inventory(parent) == before, "Rollback baseline differs from the reviewed inventory")
         restored = {name: hub.baseline_file(parent, name) for name in plan["rollback"]["replace"]}
@@ -459,7 +463,7 @@ def deploy_release(hub, plan, digest, bundle, before, journal, accept, head_chec
             plan["rollback"]["remove"], f"Explorer rollback {digest}", journal,
         )
         journal("rollback_uploaded", rollback_revision=rolled_back)
-        count = accept(rolled_back)
+        count = accept(rolled_back, assistant=baseline_assistant)
         journal("rolled_back", space_revision=rolled_back, hosted_browser_checks=count)
         raise ReleaseError("The release failed acceptance and its rollback passed")
     require(portable.fingerprint(hub.inventory(forward)) == plan["after_sha256"],
@@ -563,7 +567,9 @@ def deploy(args, env, context, work):
     journal("approved")
     deploy_release(
         hub, plan, digest, work / "bundle", before, journal,
-        lambda revision: hosted_acceptance(hub, revision, identity["dataset"], work),
+        lambda revision, *, assistant: hosted_acceptance(
+            hub, revision, identity["dataset"], work, assistant=assistant,
+        ),
         head_check,
     )
 

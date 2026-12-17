@@ -227,7 +227,8 @@ def test_deploy_and_restore_on_disposable_space(tmp_path, disposable_space, outc
         if outcome == "stale":
             raise release.ReleaseError("Stale platform source")
 
-    def accept(revision):
+    def accept(revision, *, assistant):
+        assert assistant is (hub.commits == 1)
         if revision != parent and hub.commits == 1:
             if outcome == "rolled_back":
                 raise release.Regression("Known application failure")
@@ -316,7 +317,8 @@ def test_rehearsal_accepts_hosted_baseline_without_writing(tmp_path, disposable_
     events = []
     visited = []
 
-    def accept(revision):
+    def accept(revision, *, assistant):
+        assert assistant is False
         visited.append(revision)
         return 3
 
@@ -395,3 +397,29 @@ def test_missing_space_runtime_is_deferred_but_wrong_hardware_blocks(approved, h
     else:
         with pytest.raises(release.ReleaseError, match="visibility, hardware, or private Dataset pin differs"):
             hub.settings()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_hosted_contract_requires_exact_assistant_capability(monkeypatch, enabled):
+    from io import StringIO
+
+    manifest = {"campaign_sha256": "campaign", "provenance": {
+        "prepared_model_sha256": "model", "simulation_source_sha256": "source",
+    }}
+    health = {"status": "ok", "read_only": True, "scope": "full", "synthetic": False}
+    caps = {
+        "schema_version": "explorer-capabilities-v1", "mode": "explorer", "read_only": True,
+        "execution": False, "shared_persistence": False, "assistant": enabled, "training": False,
+        "browser_drafts": True, "references_available": True,
+        "campaign_sha256": "campaign", "reference_sha256": "refs",
+        "model_sha256": "model", "source_sha256": "source",
+        "molecular_views": ["mRNA", "protein", "reaction_flux", "exchange_flux"],
+    }
+    monkeypatch.setattr(release, "urlopen", lambda url, timeout: StringIO(
+        json.dumps(health if url.endswith("/health") else caps)))
+    monkeypatch.setattr(release, "request_status", lambda url, data=None: 405 if data else 401)
+    release.hosted_contract(PARENT, manifest, "refs", assistant=enabled)
+    with pytest.raises(release.Regression, match="assistant"):
+        release.hosted_contract(PARENT, manifest, "refs", assistant=not enabled)
+    with pytest.raises(release.Regression, match="reference_sha256"):
+        release.hosted_contract(PARENT, manifest, "wrong", assistant=enabled)
