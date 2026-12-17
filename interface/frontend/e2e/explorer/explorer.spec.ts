@@ -3,10 +3,10 @@ import {readFile,writeFile} from 'node:fs/promises'
 
 test.beforeEach(async({page})=>{page.on('dialog',dialog=>dialog.accept())})
 
-test('full public pages read real artifacts without assistant or mutations',async({page,request},info)=>{
+test('full public pages read real artifacts without provider configuration or shared mutations',async({page,request},info)=>{
   const failures:string[]=[],errors:string[]=[],forbidden:string[]=[]
   page.on('pageerror',e=>errors.push(e.message))
-  page.on('request',r=>{if(new URL(r.url()).pathname.startsWith('/api/')&&(!['GET','HEAD','OPTIONS'].includes(r.method())||/assistant|provider|train/.test(r.url())))forbidden.push(r.method()+' '+r.url())})
+  page.on('request',r=>{if(new URL(r.url()).pathname.startsWith('/api/')&&(!['GET','HEAD','OPTIONS'].includes(r.method())||/provider|train/.test(r.url())))forbidden.push(r.method()+' '+r.url())})
   page.on('response',r=>{if(new URL(r.url()).pathname.startsWith('/api/')&&r.status()>=400)failures.push(r.status()+' '+r.url())})
   const cap=await(await request.get('/api/capabilities')).json();expect(cap).toMatchObject({mode:'explorer',references_available:true,execution:false})
   const exps=await(await request.get('/api/experiments')).json();expect(exps).toHaveLength(12)

@@ -51,8 +51,9 @@ def main():
     assert (
         cap["mode"] == "explorer"
         and cap["references_available"]
+        and cap["assistant"] is True
         and not any(
-            cap[k] for k in ("execution", "shared_persistence", "assistant", "training")
+            cap[k] for k in ("execution", "shared_persistence", "training")
         )
     )
     for path in [
@@ -122,8 +123,9 @@ def main():
     ] * 3
     with ThreadPoolExecutor(max_workers=8) as pool:
         assert all(pool.map(get, routes))
+    assert get("/assistant/status")["provider"] == "OpenCode"
     for path in [
-        "/assistant/status",
+        "/assistant/provider-configs",
         "/providers",
         "/train",
         "/debug",

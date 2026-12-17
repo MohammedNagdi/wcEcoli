@@ -32,7 +32,7 @@ test('guide sections have durable URLs, history and working workspace shortcuts'
   for(const section of ['not-a-section','assistant']){
     await page.goto('/guide?section='+section)
     await expect(page.getByRole('heading',{name:'Overview',exact:true})).toBeVisible()
-    await expect(page.getByRole('status')).toContainText(section==='assistant'?'Assistant is not available':'That guide section is unavailable')
+    await expect(page.getByRole('status')).toContainText(section==='assistant'?'Open Assistant from the sidebar':'That guide section is unavailable')
   }
   expect(bad).toEqual([])
 })

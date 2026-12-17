@@ -374,7 +374,7 @@ def hosted_contract(revision, manifest, reference_sha):
         capabilities = json.load(response)
     expected = {
         "schema_version": "explorer-capabilities-v1", "mode": "explorer", "read_only": True,
-        "execution": False, "shared_persistence": False, "assistant": False, "training": False,
+        "execution": False, "shared_persistence": False, "assistant": True, "training": False,
         "browser_drafts": True, "references_available": True,
         "campaign_sha256": manifest["campaign_sha256"], "reference_sha256": reference_sha,
         "model_sha256": manifest["provenance"]["prepared_model_sha256"],
