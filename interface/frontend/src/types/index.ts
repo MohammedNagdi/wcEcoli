@@ -857,7 +857,24 @@ export interface ProviderStatus {
   selected_for_runtime: boolean
 }
 
+export interface ExplorerModel {
+  id: string
+  name: string
+  variants: string[]
+  available: boolean
+  retryAt?: number
+  reset_known?: boolean
+  rate_limited?: boolean
+}
+
+export interface AssistantFreeLimit {
+  retry_after_seconds: number
+  reset_known: boolean
+}
+
 export interface ProviderLayerStatus {
+  free_limit?: AssistantFreeLimit
+  explorer_models?: ExplorerModel[]
   mode: string
   configured_provider_count: number
   selected_provider_id: string
@@ -985,6 +1002,10 @@ export interface AssistantContext {
 }
 
 export interface AssistantConversation {
+  preferred_model?: string
+  thinking_variant?: string
+  responding_model_id?: string
+  applied_variant?: string | null
   id: number
   title: string
   assistant_surface: string

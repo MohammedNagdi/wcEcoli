@@ -11,6 +11,7 @@ import { AssistantAuditPanel } from './AssistantActivity'
 import { AssistantIcon, AssistantNotice, useAssistantFocus } from './AssistantUI'
 import { useNavigationGuard } from '../common/NavigationGuard'
 import { ConfirmDialog } from '../common/ConfirmDialog'
+import { IS_EXPLORER } from '../../explorer/mode'
 import '../../styles/assistant.css'
 
 export function AssistantWorkbench({ dock = false, onClose }: { dock?: boolean; onClose?: () => void }) {
@@ -18,7 +19,8 @@ export function AssistantWorkbench({ dock = false, onClose }: { dock?: boolean; 
   const location = useLocation()
   const navigate = useNavigate()
   const param = new URLSearchParams(location.search).get('assistantView')
-  const view: AssistantView = dock ? a.dockView : param === 'settings' || param === 'activity' ? param : 'chat'
+  const requestedView = dock ? a.dockView : param
+  const view: AssistantView = requestedView === 'activity' || (!IS_EXPLORER && requestedView === 'settings') ? requestedView : 'chat'
   const root = useRef<HTMLDivElement>(null)
   const history = useRef<HTMLDivElement>(null)
   const [wide, setWide] = useState(false)
@@ -61,7 +63,13 @@ export function AssistantWorkbench({ dock = false, onClose }: { dock?: boolean; 
   }
   return <div className={`assistant-workbench ${dock ? 'assistant-workbench--dock' : ''}`} ref={root}>
     <header className="assistant-toolbar">
-      <h1>Assistant</h1>
+      <div><h1>Assistant</h1>
+        {IS_EXPLORER && <div className="assistant-model-line">
+          <span role="status">{(a.preferredModel ? undefined : a.activeConversation?.model)?.replace(/[-\s]+free$/i, '') || 'OpenCode'} · <span title="Free OpenCode model">Free</span></span>
+          <a href="https://opencode.ai/docs/console/models/#privacy" target="_blank" rel="noreferrer"
+            title="OpenCode may retain messages and page context" aria-label="OpenCode privacy">Privacy</a>
+        </div>}
+      </div>
       <div className="assistant-toolbar-actions">
         {view === 'chat' && !wide && <button className="assistant-icon-button" aria-label="History" title="History" onClick={() => setHistoryOpen(true)}><AssistantIcon name="history" /></button>}
         <button className="assistant-icon-button" aria-label="New chat" title="New chat (Alt+N)" disabled={a.sending} onClick={() => leave(() => { void a.startNewChat(); applyView('chat') })}><AssistantIcon name="plus" /></button>
@@ -69,12 +77,12 @@ export function AssistantWorkbench({ dock = false, onClose }: { dock?: boolean; 
         {onClose && <button className="assistant-icon-button" data-testid="assistant-dock-close" aria-label="Close assistant" title="Close assistant (Esc)" onClick={onClose}><AssistantIcon name="close" /></button>}
       </div>
     </header>
-    <nav className="assistant-view-nav" aria-label="Assistant views">{(['chat', 'settings', 'activity'] as const).map(item => <button key={item} aria-current={view === item ? 'page' : undefined} onClick={() => setView(item)}><AssistantIcon name={item} size={16} />{item[0].toUpperCase() + item.slice(1)}</button>)}</nav>
+    <nav className="assistant-view-nav" aria-label="Assistant views">{(IS_EXPLORER ? ['chat', 'activity'] as const : ['chat', 'settings', 'activity'] as const).map(item => <button key={item} aria-current={view === item ? 'page' : undefined} onClick={() => setView(item)}><AssistantIcon name={item} size={16} />{item[0].toUpperCase() + item.slice(1)}</button>)}</nav>
     {dock && view !== 'chat' && <button className="assistant-back" onClick={() => setView('chat')}>← Back to chat</button>}
     <div className="assistant-workbench-body">
       {wide && view === 'chat' && <aside className="assistant-history-rail" aria-label="Conversation history"><AssistantHistory /></aside>}
       {view === 'chat' && <AssistantConversation openSettings={() => setView('settings')} />}
-      {settingsVisited && <div className="assistant-secondary" hidden={view !== 'settings'} key={settingsVersion}>
+      {!IS_EXPLORER && settingsVisited && <div className="assistant-secondary" hidden={view !== 'settings'} key={settingsVersion}>
         <div className="assistant-section-heading"><h2>Settings</h2><p>Providers, models, and runtime controls.</p></div>
         {a.statusLoading && <AssistantNotice tone="neutral">Loading provider configuration…</AssistantNotice>}
         {a.statusError && <AssistantNotice retry={() => void a.refreshAssistantStatus()}>{a.statusError}</AssistantNotice>}

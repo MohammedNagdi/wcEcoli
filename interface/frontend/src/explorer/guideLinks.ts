@@ -16,7 +16,7 @@ export function resolveGuideDestination(params:URLSearchParams):{section:GuideSe
   const requested=params.get('section')||'overview'
   const known=(GUIDE_SECTION_IDS as readonly string[]).includes(requested)
   let section:GuideSection=known?requested as GuideSection:'overview',target:GuideTarget|null=null
-  let notice=known?'':requested==='assistant'?'Assistant is not available in this explorer. The overview explains the supported tools.':'That guide section is unavailable. Showing the explorer overview.'
+  let notice=known?'':requested==='assistant'?'Open Assistant from the sidebar. The overview explains the published data it can use.':'That guide section is unavailable. Showing the explorer overview.'
   if(params.has('topic')&&params.has('variant'))notice='Choose a single guide topic or experiment type. No contextual explanation has been selected.'
   else if(params.has('topic')){
     const id=params.get('topic')||''

@@ -644,13 +644,15 @@ export async function updateAssistantRuntimeSettings(
 }
 
 export interface AssistantStreamHandlers {
+  onModel?: (model: string) => void
+  onReset?: () => void
   onUser?: (message: AssistantMessage) => void
   onDelta?: (text: string) => void
   onStatus?: (tool: string) => void
   /** Every parsed application event, including metadata, prevents duplicate transport fallback. */
   onEvent?: () => void
   onDone?: (payload: AssistantStreamDone) => void
-  onError?: (message: string) => void
+  onError?: (message: string, details?: Record<string, unknown>) => void
 }
 
 /**
@@ -669,6 +671,19 @@ export async function streamAssistantMessage(
     body: JSON.stringify(data),
     signal,
   })
+  await consumeAssistantStream(res, handlers, (event) => {
+    switch (event.type) {
+      case 'user': handlers.onUser?.(event.message as AssistantMessage); break
+      case 'done': handlers.onDone?.(event as unknown as AssistantStreamDone); break
+    }
+  })
+}
+
+export async function consumeAssistantStream(
+  res: Response,
+  handlers: AssistantStreamHandlers,
+  handleEvent: (event: { type?: string; [key: string]: unknown }) => void,
+): Promise<void> {
   if (!res.ok || !res.body) {
     throw new Error(`API error ${res.status}: ${await res.text().catch(() => '')}`)
   }
@@ -684,12 +699,12 @@ export async function streamAssistantMessage(
     if (!event || typeof event !== 'object') return
     handlers.onEvent?.()
     switch (event.type) {
-      case 'user': handlers.onUser?.(event.message as AssistantMessage); break
       case 'delta': if (typeof event.text === 'string') handlers.onDelta?.(event.text); break
       case 'status': if (typeof event.tool === 'string') handlers.onStatus?.(event.tool); break
-      case 'done': handlers.onDone?.(event as unknown as AssistantStreamDone); complete = true; break
-      case 'error': handlers.onError?.(String(event.message ?? 'Response failed')); break
+      case 'error': handlers.onError?.(String(event.message ?? 'Response failed'), event); break
     }
+    handleEvent(event)
+    if (event.type === 'done') complete = true
   }
   try {
     for (;;) {

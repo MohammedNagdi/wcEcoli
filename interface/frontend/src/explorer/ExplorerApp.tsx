@@ -18,6 +18,8 @@ import {ExplorerGuide} from './ExplorerGuide'
 import {ConfirmDialog} from '../components/common/ConfirmDialog'
 import {useExplorerReadiness} from './useExplorerReadiness'
 import {allDrafts,downloadDrafts,duplicateDraft,getDraft,importDocument,removeDraft,saveDraft,type PersonalDraft} from './drafts'
+import {AssistantProvider} from '../components/assistant/AssistantProvider'
+import {AssistantPage} from '../components/assistant/AssistantPage'
 import '../styles/home.css'
 import './explorer.css'
 
@@ -39,7 +41,7 @@ function PublicShell(){
 export default function ExplorerApp(){
   const {ready,error,retry}=useExplorerReadiness()
   if(!ready)return <main className="max-w-xl mx-auto p-8"><h1 className="text-xl font-semibold">Public explorer</h1><ErrorNotice message={error}/>{error?<button className="explorer-button" onClick={retry}>Retry configuration</button>:<p role="status">Checking the published release…</p>}</main>
-  return <NavigationGuardProvider><WorkspaceUrlSync/><Routes>
+  return <NavigationGuardProvider><AssistantProvider><WorkspaceUrlSync/><Routes>
     <Route path="/" element={<ExplorerHome/>}/>
     <Route element={<PublicShell/>}>
       <Route path="/explore" element={<ExploreWorkspacePage/>}/><Route path="/genes" element={<GeneCatalogPage/>}/>
@@ -49,10 +51,10 @@ export default function ExplorerApp(){
       <Route path="/experiments/environment-builder" element={<EnvironmentBuilderPage/>}/>
       <Route path="/results" element={<PublishedAndDrafts resultsOnly/>}/><Route path="/results/compare" element={<ExplorerComparison/>}/>
       <Route path="/results/:jobId" element={<PublishedResult/>}/><Route path="/design" element={<ExplorerEvidence/>}/>
-      <Route path="/guide" element={<ExplorerGuide/>}/><Route path="/assistant" element={<Unavailable subject="Assistant"/>}/><Route path="/ml" element={<Unavailable subject="ML training and model metrics"/>}/>
+      <Route path="/guide" element={<ExplorerGuide/>}/><Route path="/assistant" element={<AssistantPage/>}/><Route path="/ml" element={<Unavailable subject="ML training and model metrics"/>}/>
       <Route path="*" element={<Unavailable subject="This page"/>}/>
     </Route>
-  </Routes></NavigationGuardProvider>
+  </Routes></AssistantProvider></NavigationGuardProvider>
 }
 function ExplorerHome(){
   const {resolvedTheme}=useTheme()
@@ -61,7 +63,7 @@ function ExplorerHome(){
   return <main className="home-page explorer-home">
     <header className="home-header"><Link className="font-semibold text-lg" to="/">wcEcoli</Link><nav className="flex items-center gap-5" aria-label="Main navigation"><Link to="/explore">Explore</Link><Link to="/results">Results</Link><Link to="/experiments/new">Design</Link><Link to="/guide">Guide</Link><ThemeToggle/></nav></header>
     <section className="explorer-home-hero"><p className="home-eyebrow">Whole-cell model explorer</p><h1>Explore the cell.<br/>Design the next question.</h1><p>Browse twelve real model experiments and their molecular trajectories. Build your own experiment plans using the reference catalogs, then keep or download them from your browser.</p>
-      <div className="flex flex-wrap gap-3 mt-6"><Link className="explorer-button primary" to="/results">Explore published results</Link><Link className="explorer-button" to="/experiments/new">Design an experiment</Link></div>
+      <div className="flex flex-wrap gap-3 mt-6"><Link className="explorer-button primary" to="/results">Explore published results</Link><Link className="explorer-button" to="/assistant">Ask the Assistant</Link><Link className="explorer-button" to="/experiments/new">Design an experiment</Link></div>
     </section>
     <section className="explorer-home-evidence"><div><h2 className="text-2xl font-semibold">A result you can inspect.</h2><p>Follow measured mass and growth across generations, inspect recorded molecular series, and compare the published controls. Questions and model limitations stay beside the data.</p><Link to="/results" className="text-brand-600">Open the campaign →</Link></div><picture><img src={resolvedTheme==='dark'?'/previews/results-dark.webp':'/previews/results.webp'} alt="Real published wcEcoli experiment charts" width="1440" height="1100"/></picture></section>
     <section className="explorer-home-evidence"><picture><img src={resolvedTheme==='dark'?'/previews/designer-dark.webp':'/previews/designer.webp'} alt="Personal experiment draft designer" width="1440" height="1100" loading="lazy"/></picture><div><h2 className="text-2xl font-semibold">Turn a hypothesis into a plan.</h2><p>Use the existing single, batch and environment builders. Reference checks explain the configuration; they do not promise a phenotype or establish runtime readiness.</p><Link to="/experiments" className="text-brand-600">Published experiments and my drafts →</Link></div></section>
@@ -92,7 +94,8 @@ function PublishedAndDrafts({resultsOnly=false}:{resultsOnly?:boolean}){
   </div>
 }
 function PublishedResult(){
-  const {jobId}=useParams(),[exp,setExp]=useState<Published|null>(null)
+  const {jobId}=useParams()
+  const [exp,setExp]=useState<Published|null>(null)
   useEffect(()=>{setExp(null);void read(`/jobs/${jobId}`).then(j=>read(`/experiments/${j.experiment_id}`)).then(setExp).catch(()=>{})},[jobId])
   return <><section className="mx-auto max-w-7xl p-3 border-b text-sm" aria-label="Published result context">{exp&&<><strong>{exp.name}</strong> · seed 0 · actual generations {exp.actual_generations.join(', ')} · lineage outcome: {exp.outcome}. {exp.reason}<div className="mt-2 flex gap-4"><Link to={`/experiments/new?duplicate=${exp.id}`}>Design from this experiment</Link><Link to={`/results/compare?ids=${[exp.id].join(',')}`}>Compare published references</Link></div><p className="mt-2">Molecular context summaries use generation 0; trajectory charts retain all actual generations. Missing channels have no fabricated curves.</p>{exp.transcription_unit_id&&<p>Expression perturbation targets {exp.transcription_unit_id}. Co-targeted genes: {exp.co_targeted_genes?.join(', ')||'none'}.</p>}</>}</section><ResultsPage/></>
 }
