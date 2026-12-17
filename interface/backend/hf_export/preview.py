@@ -80,7 +80,14 @@ async def lifespan(_app):
     _app.state.read_gate = asyncio.Semaphore(2)
     with startup_signals():
         bundle()  # fail closed; no migrations/reingestion/provider initialization
-    yield
+    runtime = getattr(_app.state, "opencode", None)
+    if runtime:
+        await runtime.start()
+    try:
+        yield
+    finally:
+        if runtime:
+            await runtime.close()
 
 
 app = FastAPI(
@@ -92,12 +99,16 @@ app = FastAPI(
 )
 
 # Register static catalog routes before the existing numeric detail routes.
-_experiment_record, _job_record = install(app, lambda: bundle(), lambda job_id: result(job_id))
+_experiment_record, _job_record, _assistant_reads = install(
+    app, lambda: bundle(), lambda job_id: result(job_id), lambda: REQUIRE_FULL_RELEASE
+)
 
 
 @app.middleware("http")
 async def reject_writes(request: Request, call_next):
-    if request.method not in ("GET", "HEAD", "OPTIONS"):
+    if request.method not in ("GET", "HEAD", "OPTIONS") and not (
+        request.method == "POST" and request.url.path == "/api/assistant/chat" and REQUIRE_FULL_RELEASE
+    ):
         return JSONResponse(
             status_code=405,
             content=dict(detail="Read-only explorer; mutations and execution unavailable"),
