@@ -6,10 +6,10 @@ import {persistence as local} from '../src/deployment/persistence-local'
 import {persistence as explorer} from '../src/deployment/persistence-explorer'
 import {deleteExperiment,deleteBatch,cancelJob,deleteJobPermanent,streamAssistantMessage} from '../src/api/client'
 const fingerprint='a'.repeat(64)
-const valid={schema_version:'explorer-capabilities-v1',mode:'explorer',read_only:true,execution:false,shared_persistence:false,assistant:false,training:false,browser_drafts:true,references_available:true,molecular_views:['mRNA','protein','reaction_flux','exchange_flux'],campaign_sha256:fingerprint,reference_sha256:fingerprint,model_sha256:fingerprint,source_sha256:fingerprint}
+const valid={schema_version:'explorer-capabilities-v1',mode:'explorer',read_only:true,execution:false,shared_persistence:false,assistant:true,training:false,browser_drafts:true,references_available:true,molecular_views:['mRNA','protein','reaction_flux','exchange_flux'],campaign_sha256:fingerprint,reference_sha256:fingerprint,model_sha256:fingerprint,source_sha256:fingerprint}
 test('capabilities reject malformed, incompatible and incomplete responses',()=>{
  assert.equal(validateExplorerCapabilities(valid).mode,'explorer')
- for(const value of [null,[],{}, {...valid,read_only:'true'},{...valid,execution:true},{...valid,molecular_views:[]},{...valid,reference_sha256:'bad'},{...valid,references_available:false}])assert.throws(()=>validateExplorerCapabilities(value))
+ for(const value of [null,[],{}, {...valid,read_only:'true'},{...valid,execution:true},{...valid,assistant:false},{...valid,molecular_views:[]},{...valid,reference_sha256:'bad'},{...valid,references_available:false}])assert.throws(()=>validateExplorerCapabilities(value))
 })
 test('retry clears provenance and stale attempts cannot publish or clear readiness',()=>{
  const first=beginExplorerReadiness();assert.throws(draftBinding);assert.equal(acceptExplorerCapabilities(first,valid),true)

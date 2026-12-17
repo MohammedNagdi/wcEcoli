@@ -39,4 +39,18 @@ The React site and API share the same origin; deep links work without a proxy.
 
 Browser drafts are specific to the browser and origin. Export them before
 changing ports, domains or clearing site storage. No shared database writes,
-simulation runner, assistant, provider or training services are included.
+simulation runner or training services are included.
+
+The Assistant uses OpenCode’s free models through the private OpenCode server. Auto
+rotates models for new chats and can switch if capacity runs out. Visitors can
+pin a free model for a chat and select a thinking level where supported.
+Manual selections stay pinned until the visitor switches. OpenCode receives only the
+Explorer lookup and draft tools. If a model attempts a blocked tool, Explorer
+retries with guidance and can switch models in Auto mode.
+An OpenCode limit pauses the affected model. When all available models
+are rate-limited, the assistant pauses and shows the earliest known retry time.
+The browser tab holds chat history. Temporary server sessions expire after
+30 minutes of inactivity or when the Space restarts. Messages and selected
+published context go to OpenCode. The Assistant can look up published data and
+prepare a personal design draft for confirmation. See the
+[OpenCode privacy notes](https://opencode.ai/docs/console/models/#privacy).

@@ -25,7 +25,7 @@ FRONTEND = ROOT / "interface/frontend"
 PROJECT = "wcecoli-explorer"
 MODULES = (
     "__init__.py", "converter.py", "demo_campaign.py", "explorer_contract.py",
-    "explorer_routes.py", "preview.py", "production.py", "release_bootstrap.py",
+    "explorer_routes.py", "explorer_assistant.py", "opencode_runtime.py", "explorer_plugin.ts", "explorer_assistant_tools.py", "preview.py", "production.py", "release_bootstrap.py",
 )
 CONFIGS = ("package.json", "package-lock.json", "index.html", "tsconfig.json",
            "vite.config.ts", "tailwind.config.js", "postcss.config.js")
