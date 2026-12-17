@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Query
 import h5py
 
 
-def install(app, get_bundle, get_result):
+def install(app, get_bundle, get_result, assistant_available=lambda: False):
     router = APIRouter(prefix="/api")
     reference_cache = {}
     lock = RLock()
@@ -151,7 +151,7 @@ def install(app, get_bundle, get_result):
             read_only=True,
             execution=False,
             shared_persistence=False,
-            assistant=False,
+            assistant=assistant_available(),
             training=False,
             browser_drafts=True,
             references_available=refs is not None,
@@ -584,4 +584,7 @@ def install(app, get_bundle, get_result):
         )
 
     app.include_router(router)
-    return experiment_record, job_record
+    reads = dict(gene=gene, genes=genes, network=subnetwork, conditions=conditions, recipes=recipes,
+                 timelines=timelines, experiments=experiments, jobs=jobs, compare=compare,
+                 state_explorer=state_explorer)
+    return experiment_record, job_record, reads
