@@ -7,12 +7,17 @@ from fastapi import HTTPException
 from fastapi.responses import FileResponse
 
 from . import preview
+from .explorer_assistant import install as install_assistant
 from .release_bootstrap import expected_digest
 
 preview.ROOT = Path(os.environ.get("EXPLORER_RELEASE", "/data/current"))
 preview.REQUIRE_FULL_RELEASE = True
 preview.EXPECTED_MANIFEST_SHA256 = expected_digest()
 app = preview.app
+install_assistant(app, {
+    **preview._assistant_reads, "job": preview.job, "experiment": preview.experiment,
+    "timeseries": preview.timeseries, "molecule_series": preview.molecule_series,
+})
 STATIC = Path(os.environ.get("EXPLORER_STATIC", "/app/static")).resolve()
 # Minimal Python images omit parts of the OS MIME database (notably WebP).
 # Pin the formats produced by our frontend rather than relying on host guesses.
