@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { getAssistantConfirmations, getAssistantToolCalls, getAssistantProvenance } from '../../api/client'
+import { getAssistantConfirmations, getAssistantToolCalls, getAssistantProvenance } from '@deployment/assistant-client'
 import type { AssistantConfirmation, AssistantToolCall, AssistantProvenance } from '../../types'
 import { formatDateTime } from './assistantPresentation'
 import { StatusPill } from './AssistantPrimitives'

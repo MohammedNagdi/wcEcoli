@@ -54,7 +54,7 @@
 @media(max-width:767px){.explorer-guide .guide-header{padding:18px 16px 12px}.explorer-guide .guide-nav{margin-inline:16px}.explorer-guide .guide-content{padding:20px 16px}.explorer-guide .guide-targets{grid-template-columns:1fr}.explorer-guide summary code{display:block;margin-left:0}.explorer-guide .guide-card-body{padding-inline:12px}}
 /* The native shell has no mobile guide route. Adapt only this explorer subtree. */
 @media(max-width:639px){
-  .app-shell:has(.explorer-guide-layout)>aside{display:none}
+  .app-shell:has(.explorer-guide-layout)>aside[data-drawer-open]{display:none}
   .app-shell:has(.explorer-guide-layout)>main{padding:0;overflow:hidden}
   .explorer-guide .guide-mobile-tools{display:flex;align-items:center;gap:12px;flex-shrink:0;padding:12px 16px;border-bottom:1px solid rgb(var(--color-border-subtle))}
   .explorer-guide .guide-wordmark{font-weight:600;margin-right:auto}

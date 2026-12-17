@@ -1,5 +1,6 @@
 import { useCallback, createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode, RefObject } from 'react'
+import { IS_EXPLORER } from '../../explorer/mode'
 import { useLocation } from 'react-router-dom'
 import {
   getPlatformStatus,
@@ -20,8 +21,8 @@ import {
   previewAssistantTool,
   executeAssistantTool,
   dismissAssistantToolCall,
-} from '../../api/client'
-import type { AssistantMemory } from '../../api/client'
+} from '@deployment/assistant-client'
+import type { AssistantMemory } from '@deployment/assistant-client'
 import type {
   AssistantConversation,
   AssistantContext,
@@ -131,11 +132,14 @@ export interface AssistantContextValue {
   statusLoading: boolean
   statusError: string | null
   refreshAssistantStatus: () => Promise<void>
+  freeLimit: { retryAt: number; resetKnown: boolean } | null
   runtimeReady: boolean
   runtimeLabel: string
   providerConfigured: boolean
   selectedProviderId: string
   selectedModel: string
+  preferredModel: string
+  thinkingVariant: string
   selectionAvailable: boolean
 
   // Page context (reactive to the route; pages can register richer context)
@@ -160,6 +164,7 @@ export interface AssistantContextValue {
   streamingText: string | null
   streamingTool: string | null
   resolvedNote: string | null
+  resolvedDraftPath: string | null
   memory: AssistantMemory | null
   memoryError: string | null
   memoryLoading: boolean
@@ -183,11 +188,11 @@ export interface AssistantContextValue {
   startNewChat: () => Promise<void>
   removeConversation: (conversationId: number) => Promise<boolean>
   renameConversation: (conversationId: number, title: string) => Promise<boolean>
-  selectConversationRuntime: (providerId: string, model: string) => Promise<void>
+  selectConversationRuntime: (providerId: string, model: string, variant?: string) => Promise<void>
   sendMessage: (presetContent?: string) => Promise<void>
   inspectCurrentResult: () => Promise<void>
   runReadOnlyProposal: (proposal: AssistantToolCall) => Promise<void>
-  handleProposalResolved: (proposalId: number, outcome: 'executed' | 'rejected') => void
+  handleProposalResolved: (proposalId: number, outcome: 'executed' | 'rejected', draftPath?: string) => void
 }
 
 const AssistantCtx = createContext<AssistantContextValue | null>(null)
@@ -242,6 +247,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const [providerModelOptions, setProviderModelOptions] = useState<AssistantProviderModelOption[]>([])
   const [statusLoading, setStatusLoading] = useState(false)
   const [statusError, setStatusError] = useState<string | null>(null)
+  const [freeLimit, setFreeLimit] = useState<AssistantContextValue['freeLimit']>(null)
 
   async function refreshAssistantStatus() {
     const request = ++statusRequest.current
@@ -253,16 +259,29 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
       if (!mounted.current || request !== statusRequest.current) return
       if (!platformStatus?.providers || !Array.isArray(configs) || !Array.isArray(options)) throw new Error('Assistant configuration could not be read.')
       setStatus(platformStatus)
+      const limit = platformStatus.providers.free_limit
+      setFreeLimit(limit ? { retryAt: Date.now() + limit.retry_after_seconds * 1000, resetKnown: limit.reset_known } : null)
       setProviderConfigs(configs)
       setProviderModelOptions(options)
       setStatusError(null)
     } catch (err) {
-      if (mounted.current && request === statusRequest.current) setStatusError(err instanceof Error ? err.message : String(err))
+      if (mounted.current && request === statusRequest.current) {
+        setStatusError(err instanceof Error ? err.message : String(err))
+        if (IS_EXPLORER) setFreeLimit(limit => limit && limit.retryAt > Date.now() ? limit : null)
+      }
     } finally {
       if (mounted.current && request === statusRequest.current) setStatusLoading(false)
     }
   }
-  useEffect(() => { void refreshAssistantStatus() }, [])
+  const showAssistant = isOpen || location.pathname === '/assistant'
+  useEffect(() => {
+    if (!IS_EXPLORER || showAssistant) void refreshAssistantStatus()
+  }, [IS_EXPLORER && showAssistant])
+  useEffect(() => {
+    if (!IS_EXPLORER || !showAssistant || !freeLimit) return
+    const timer = window.setTimeout(() => void refreshAssistantStatus(), Math.max(1000, freeLimit.retryAt - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [showAssistant, freeLimit])
 
   const runtimeReady = Boolean(status?.providers.runtime_ready)
   const runtimeLabel = status?.providers.active_runtime_provider_id
@@ -281,16 +300,18 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   // context (their selected gene/job/etc.) via useRegisterAssistantContext, which overrides this.
   const urlContext = useMemo<AssistantContext>(() => {
     const params = new URLSearchParams(location.search)
+    const forwarded = !IS_EXPLORER || location.pathname === '/assistant'
     return {
-      route: params.get('route') || `${location.pathname}${location.search}`,
+      route: (forwarded && params.get('route')) || `${location.pathname}${location.search}`,
       selected_gene: params.get('gene') || null,
       selected_experiment: parseOptionalNumber(params.get('experiment')),
-      selected_job: parseOptionalNumber(params.get('job')),
+      selected_job: parseOptionalNumber(params.get('job')) ??
+        (IS_EXPLORER ? parseOptionalNumber(/^\/results\/(\d+)$/.exec(location.pathname)?.[1] ?? null) : null),
       selected_result: parseOptionalNumber(params.get('result')),
       selected_condition: params.get('condition') || null,
       selected_variant_type: params.get('variant_type') || null,
       selected_builder_section: params.get('builder_section') || null,
-      assistant_surface: params.get('surface') || 'central',
+      assistant_surface: (forwarded && params.get('surface')) || 'central',
       page_state: null,
     }
   }, [location.pathname, location.search])
@@ -299,7 +320,12 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const registerContext = (registration: PageAssistantRegistration) => setPageRegistration(registration)
   const clearContext = () => setPageRegistration(null)
   const context = useMemo<AssistantContext>(
-    () => (pageRegistration ? { ...urlContext, ...pageRegistration.context } : urlContext),
+    () => pageRegistration ? {
+      ...urlContext, ...pageRegistration.context,
+      ...(IS_EXPLORER && {
+        selected_job: pageRegistration.context.selected_job ?? urlContext.selected_job,
+      }),
+    } : urlContext,
     [urlContext, pageRegistration],
   )
 
@@ -310,6 +336,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const [conversations, setConversations] = useState<AssistantConversation[]>([])
   const [activeConversation, setActiveConversation] = useState<AssistantConversation | null>(null)
   const [draftProviderId, setDraftProviderId] = useState('')
+  const [draftVariant, setDraftVariant] = useState('')
   const [draftModel, setDraftModel] = useState('')
   const [messages, setMessages] = useState<AssistantMessage[]>([])
   const [proposals, setProposals] = useState<AssistantToolCall[]>([])
@@ -324,6 +351,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null)
   const [streamingText, setStreamingText] = useState<string | null>(null)
   const [streamingTool, setStreamingTool] = useState<string | null>(null)
+  const [resolvedDraftPath, setResolvedDraftPath] = useState<string | null>(null)
   const [resolvedNote, setResolvedNote] = useState<string | null>(null)
   const memoryRequest = useRef(0)
   const [memoryError, setMemoryError] = useState<string | null>(null)
@@ -344,8 +372,20 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const thinkingRef = useRef<string[]>([])
   const selectedProviderId = activeConversation?.provider_id || draftProviderId
   const selectedModel = activeConversation?.model || draftModel
+  const preferredModel = activeConversation ? activeConversation.preferred_model ?? '' : draftModel
+  const thinkingVariant = activeConversation ? activeConversation.thinking_variant ?? '' : draftVariant
+  const models = status?.providers.explorer_models
+  const chosen = models?.find(model => model.id === preferredModel)
+  const manualReady = !preferredModel || (chosen?.available && (!thinkingVariant || chosen.variants.includes(thinkingVariant)))
+  useEffect(() => {
+    if (!IS_EXPLORER || !showAssistant || freeLimit || !models?.length) return
+    const retryAt = Math.min(...models.map(model => model.retryAt ?? Infinity))
+    if (!Number.isFinite(retryAt)) return
+    const timer = window.setTimeout(() => void refreshAssistantStatus(), Math.max(1000, retryAt - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [models, showAssistant, freeLimit])
   const selectedOption = providerModelOptions.find((option) => option.provider_id === selectedProviderId)
-  const selectionAvailable = !statusError && Boolean(selectedOption?.models.includes(selectedModel))
+  const selectionAvailable = !statusError && (IS_EXPLORER ? runtimeReady && !freeLimit && Boolean(manualReady) : Boolean(selectedOption?.models.includes(selectedModel)))
   const inspectionContextKey = [
     context.route,
     context.selected_gene,
@@ -445,6 +485,8 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     setMessageError(null)
     setError(null)
     setCompactionNotice(false)
+    setResolvedNote(null)
+    setResolvedDraftPath(null)
     setThinkingSegments([])
     setInterruptedTurn(null)
     setMessages([])
@@ -458,6 +500,12 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
       if (!mounted.current || request !== messageRequest.current) return
       if (!Array.isArray(rows) || !Array.isArray(proposalRows)) throw new Error('Conversation data could not be read.')
       setMessages(rows)
+      if (IS_EXPLORER) {
+        const entries = rows as (AssistantMessage & { tool_results?: ToolResultEntry[] })[]
+        setMessageToolResults(current => ({ ...current, ...Object.fromEntries(
+          entries.filter(row => row.tool_results?.length).map(row => [row.id, row.tool_results!])
+        ) }))
+      }
       setProposals(proposalRows.filter(row => !proposalReviews[row.id]?.execution?.executed && proposalReviews[row.id]?.confirmation?.status !== 'rejected'))
     } catch (err) {
       if (mounted.current && request === messageRequest.current) setMessageError(err instanceof Error ? err.message : String(err))
@@ -477,6 +525,12 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
       if (!mounted.current || request !== messageRequest.current || activeIdRef.current !== id) return
       if (!Array.isArray(rows) || !Array.isArray(calls)) throw new Error('Conversation data could not be read.')
       setMessages(rows)
+      if (IS_EXPLORER) {
+        const entries = rows as (AssistantMessage & { tool_results?: ToolResultEntry[] })[]
+        setMessageToolResults(current => ({ ...current, ...Object.fromEntries(
+          entries.filter(row => row.tool_results?.length).map(row => [row.id, row.tool_results!])
+        ) }))
+      }
       setProposals(calls)
       setInterruptedTurn(current => {
         if (!current || current.conversationId !== id) return current
@@ -549,11 +603,14 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     setTurnState('idle')
     setError(null)
     setCompactionNotice(false)
+    setResolvedNote(null)
+    setResolvedDraftPath(null)
     setThinkingSegments([])
     clearInspection()
     setActiveConversation(null)
     setMessages([])
     setProposals([])
+    setDraftVariant('')
     setInput(drafts.current.new ?? '')
     const defaultProvider = status?.providers.active_runtime_provider_id
     const option = providerModelOptions.find((item) => item.provider_id === defaultProvider) ?? providerModelOptions[0]
@@ -577,6 +634,8 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
       if (activeIdRef.current === conversationId) {
         ++messageRequest.current
         activeIdRef.current = null
+        setDraftVariant('')
+        if (IS_EXPLORER) setDraftModel('')
         setInput(drafts.current.new ?? '')
         setInterruptedTurn(null)
         setMessageLoading(false)
@@ -609,12 +668,13 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  async function selectConversationRuntime(providerId: string, model: string) {
-    if (sendingRef.current) return
+  async function selectConversationRuntime(providerId: string, model: string, variant = '') {
+    if (sendingRef.current || (IS_EXPLORER && providerId !== 'opencode')) return
     const id = activeIdRef.current
     const request = ++runtimeRequest.current
     setError(null)
     if (!activeConversation) {
+      setDraftVariant(variant)
       setDraftProviderId(providerId)
       setDraftModel(model)
       return
@@ -622,7 +682,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     runtimeChangingRef.current = true
     setRuntimeChanging(true)
     try {
-      const updated = await updateAssistantConversation(activeConversation.id, { provider_id: providerId, model })
+      const updated = await updateAssistantConversation(activeConversation.id, { provider_id: providerId, model, ...(IS_EXPLORER && { thinking_variant: variant }) })
       if (request !== runtimeRequest.current || id !== activeIdRef.current) return
       setActiveConversation(updated)
       setConversations((current) => current.map((item) => (item.id === updated.id ? updated : item)))
@@ -642,6 +702,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
       context,
       provider_id: draftProviderId,
       model: draftModel,
+      ...(IS_EXPLORER && { thinking_variant: draftVariant }),
     })
     activeIdRef.current = conversation.id
     delete drafts.current.new
@@ -701,6 +762,19 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
         setStreamingText('')
         await streamAssistantMessage(conversation.id, { content, context }, {
           onEvent: () => { receivedEvent = true },
+          onModel: model => {
+            setActiveConversation(current => current ? { ...current, model } : current)
+            setConversations(current => current.map(item => item.id === conversation.id ? { ...item, model } : item))
+          },
+          onReset: () => {
+            cancelDisplayFrame()
+            streamingRef.current = ''
+            thinkingRef.current = []
+            setStreamingText('')
+            setThinkingSegments([])
+            setStreamingTool(null)
+            setTurnState('waiting')
+          },
           onUser: message => {
             userMessageId = message.id
             setMessages(current => current.map(item => item.id === tempId ? message : item))
@@ -731,23 +805,38 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
             if (thinkingRef.current.length) setMessageThinking(current => ({ ...current, [id]: thinkingRef.current }))
             if (exchange.tool_results?.length) setMessageToolResults(current => ({ ...current, [id]: exchange.tool_results! }))
           },
-          onError: message => { throw new Error(message) },
+          onError: (message, details) => {
+            if (IS_EXPLORER && (details?.code === 'model_unavailable' || details?.code === 'invalid_selection')) {
+              void refreshAssistantStatus()
+              throw new DOMException(message, 'ExplorerSelectionError')
+            }
+            if (IS_EXPLORER && details?.code === 'free_limit' && typeof details.retry_after_seconds === 'number') {
+              setFreeLimit({ retryAt: Date.now() + details.retry_after_seconds * 1000, resetKnown: details.reset_known === true })
+              throw new DOMException(message, 'OpenCodeFreeLimit')
+            }
+            throw new Error(message)
+          },
         }, controller.signal)
         if (!completed) throw new Error('The response ended before completion.')
       } catch (err) {
         if (completed) return
         if (controller.signal.aborted || receivedEvent) throw err
+        if (IS_EXPLORER) throw err
         applyExchange(await createAssistantMessage(conversation.id, { content, context }))
       }
       setTurnState('idle')
     } catch (err) {
       if (!mounted.current) return
       const stopped = controller.signal.aborted
+      const quotaBlocked = err instanceof DOMException && ['OpenCodeFreeLimit', 'ExplorerSelectionError'].includes(err.name)
       setTurnState(stopped ? 'stopped' : 'interrupted')
-      setInterruptedTurn({ conversationId, acceptedMessageId: receivedEvent ? userMessageId === tempId ? lastKnownMessageId : userMessageId : undefined, text: streamingRef.current || thinkingRef.current.join('\n\n'), status: stopped ? 'stopped' : 'interrupted', reconciled: !receivedEvent })
-      if (!stopped) setError(err instanceof Error ? err.message : String(err))
-      setMessages(current => current.map(message => message.id === userMessageId ? { ...message, status: receivedEvent ? 'stored' : 'failed' } : message))
-      if (!receivedEvent) {
+      const turnStored = !IS_EXPLORER && receivedEvent
+      setInterruptedTurn(quotaBlocked ? null : { conversationId, acceptedMessageId: turnStored ? userMessageId === tempId ? lastKnownMessageId : userMessageId : undefined, text: streamingRef.current || thinkingRef.current.join('\n\n'), status: stopped ? 'stopped' : 'interrupted', reconciled: !turnStored })
+      if (!stopped && !quotaBlocked) setError(err instanceof Error ? err.message : String(err))
+      setMessages(current => IS_EXPLORER
+        ? current.filter(message => message.id !== tempId)
+        : current.map(message => message.id === userMessageId ? { ...message, status: turnStored ? 'stored' : 'failed' } : message))
+      if (!turnStored) {
         setInput(content)
         drafts.current[String(conversationId ?? 'new')] = content
       } else if (conversationId != null) {
@@ -820,9 +909,10 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  function handleProposalResolved(proposalId: number, outcome: 'executed' | 'rejected') {
+  function handleProposalResolved(proposalId: number, outcome: 'executed' | 'rejected', draftPath?: string) {
     setProposals((current) => current.filter((item) => item.id !== proposalId))
-    setResolvedNote(outcome === 'executed' ? 'Action confirmed and executed.' : 'Proposal dismissed.')
+    setResolvedDraftPath(draftPath ?? null)
+    setResolvedNote(draftPath ? 'Draft saved in this browser.' : outcome === 'executed' ? 'Action confirmed and executed.' : 'Proposal dismissed.')
 
     if (proposalId > 0) {
       dismissAssistantToolCall(proposalId, outcome).catch(() => {})
@@ -854,6 +944,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     statusLoading,
     statusError,
     refreshAssistantStatus,
+    freeLimit,
     runtimeReady,
     runtimeLabel: selectedProviderId
       ? `${selectedProviderId}${selectedModel ? ` (${selectedModel})` : ''}`
@@ -861,6 +952,8 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     providerConfigured: selectionAvailable,
     selectedProviderId,
     selectedModel,
+    preferredModel,
+    thinkingVariant,
     selectionAvailable,
     context,
     registerContext,
@@ -881,6 +974,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     streamingText,
     streamingTool,
     resolvedNote,
+    resolvedDraftPath,
     memory, memoryError, memoryLoading, refreshMemory,
     compactionNotice,
     thinkingSegments,

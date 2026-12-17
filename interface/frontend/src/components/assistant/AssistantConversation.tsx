@@ -1,4 +1,6 @@
+import { Link } from 'react-router-dom'
 import { useLayoutEffect, useState } from 'react'
+import { IS_EXPLORER } from '../../explorer/mode'
 import { useAssistant } from './AssistantProvider'
 import { AssistantComposer } from './AssistantComposer'
 import { AssistantContextPanel } from './AssistantContextPanel'
@@ -55,7 +57,16 @@ export function AssistantConversation({ openSettings }: { openSettings: () => vo
   return <div className="assistant-chat">
     <div className="assistant-conversation-heading"><span className="assistant-eyebrow">Scientific workbench</span><h2>{a.activeConversation?.title ?? 'New chat'}</h2></div>
     <AssistantContextPanel />
-    {a.statusError ? <AssistantNotice retry={() => void a.refreshAssistantStatus()}>Assistant status unavailable: {a.statusError}</AssistantNotice> : a.statusLoading ? <AssistantNotice tone="neutral">Checking assistant availability…</AssistantNotice> : !a.selectionAvailable ? <AssistantNotice tone="neutral"><span>{a.providerConfigured || a.providerModelOptions.length ? 'This conversation’s model is unavailable. Choose a configured model.' : 'Configure a provider to start chatting.'} <button className="assistant-text-button" onClick={openSettings}>Open settings</button></span></AssistantNotice> : null}
+    {IS_EXPLORER && a.preferredModel && !a.selectionAvailable && !a.statusLoading && !a.statusError && !a.freeLimit ?
+      <AssistantNotice tone="neutral">
+        This selection is unavailable.{' '}
+        <button className="assistant-text-button" disabled={a.sending} onClick={() => void a.selectConversationRuntime('opencode', '')}>Switch to Auto</button>
+      </AssistantNotice> : IS_EXPLORER && a.freeLimit ? <AssistantNotice tone="neutral">
+      <span>All available OpenCode models are rate-limited.{a.freeLimit.resetKnown && <> Try after <time dateTime={new Date(a.freeLimit.retryAt).toISOString()}>{new Date(a.freeLimit.retryAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })}</time>.</>} </span>
+      {a.context.selected_job != null
+        ? <button className="assistant-text-button" disabled={a.inspecting} onClick={() => void a.inspectCurrentResult()}>Inspect result</button>
+        : <Link className="assistant-text-button" to="/results" onClick={a.closeAssistant}>Browse results</Link>}
+    </AssistantNotice> : a.statusError ? <AssistantNotice retry={() => void a.refreshAssistantStatus()}>Assistant status unavailable: {a.statusError}</AssistantNotice> : a.statusLoading ? <AssistantNotice tone="neutral">Checking assistant availability…</AssistantNotice> : !a.selectionAvailable ? <AssistantNotice tone="neutral" retry={IS_EXPLORER ? () => void a.refreshAssistantStatus() : undefined}>{IS_EXPLORER ? 'OpenCode is unavailable right now.' : <span>{a.providerConfigured || a.providerModelOptions.length ? 'This conversation’s model is unavailable. Choose a configured model.' : 'Configure a provider to start chatting.'} <button className="assistant-text-button" onClick={openSettings}>Open settings</button></span>}</AssistantNotice> : null}
     <div className="assistant-messages" data-testid="assistant-scroll-region" ref={a.scrollRef} onScroll={onScroll}>
       {a.messageLoading && <p className="assistant-muted" role="status">Loading messages…</p>}
       {a.messageError && <AssistantNotice retry={() => void a.reloadMessages()}>{a.messageError}</AssistantNotice>}

@@ -110,7 +110,11 @@ export function Shell({ children }: { children: ReactNode }) {
   const navigationButton = useRef<HTMLButtonElement>(null)
   const sidebarRef = useRef<HTMLElement>(null)
   const labelsHidden = !mobileWorkspace && (compactWorkspace || collapsed)
-  const besideWorkspace = shellWidth - (mobileWorkspace ? 0 : labelsHidden ? 64 : 240) >= 1160
+  const availableWorkspace = shellWidth - (mobileWorkspace ? 0 : labelsHidden ? 64 : 240)
+  const besideWorkspace = availableWorkspace >= 1160
+  const assistantMaxWidth = IS_EXPLORER && !mobileViewport
+    ? Math.floor(besideWorkspace ? availableWorkspace - 460 : shellWidth - 32)
+    : undefined
   const modalAssistant = a.isOpen && location.pathname !== '/assistant' && !besideWorkspace
   useEffect(() => {
     const observer = new ResizeObserver(() => { setShellWidth(shellRef.current?.clientWidth ?? window.innerWidth); setWorkspaceWidth(mainRef.current?.clientWidth ?? window.innerWidth) })
@@ -296,7 +300,7 @@ export function Shell({ children }: { children: ReactNode }) {
         </div>
 
         <nav aria-label="Platform navigation" className="min-h-0 flex-1 overflow-y-auto px-2 py-3">
-          {NAV_GROUPS.filter(group=>!IS_EXPLORER||group.id!=='assistant').map(group=>IS_EXPLORER?{...group,label:group.id==='simulate'?'Design':group.label,items:group.items.filter(item=>item.path!=='/ml')}:group).map((group) => (
+          {NAV_GROUPS.map(group=>IS_EXPLORER?{...group,label:group.id==='simulate'?'Design':group.label,items:group.items.filter(item=>item.path!=='/ml')}:group).map((group) => (
             <div key={group.id} className="mb-4">
               {!labelsHidden && group.label && (
                 <div className="mb-1 px-2 text-[11px] font-semibold uppercase tracking-wide text-gray-400">
@@ -357,7 +361,7 @@ export function Shell({ children }: { children: ReactNode }) {
         <WorkspaceWidthContext.Provider value={workspaceWidth}>{children}</WorkspaceWidthContext.Provider>
       </main>
       <CommandSearch open={commandSearchOpen} onClose={() => setCommandSearchOpen(false)} />
-      {!IS_EXPLORER && <AssistantDock besideWorkspace={besideWorkspace} />}
+      <AssistantDock besideWorkspace={besideWorkspace} maxWidth={assistantMaxWidth} />
     </div>
   )
 }

@@ -1,3 +1,4 @@
+import { IS_EXPLORER } from '../../explorer/mode'
 import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import type { AssistantToolPreview, AssistantToolExecution } from '../../types'
@@ -155,7 +156,7 @@ export function ToolReviewPanel({
           {execution.errors.map((error) => (
             <div key={error} className="mt-2 text-xs text-red-700">{error}</div>
           ))}
-          {execution.executed && isCreate && (
+          {!IS_EXPLORER && execution.executed && isCreate && (
             <div className="mt-3 flex flex-wrap gap-2">
               <Link
                 to={`/experiments?experiment=${numericField(experiment.id) ?? ''}`}

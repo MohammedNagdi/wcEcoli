@@ -1,5 +1,6 @@
+import { IS_EXPLORER } from '../../explorer/mode'
 import { Link } from 'react-router-dom'
-import { previewAssistantTool, createAssistantConfirmation, resolveAssistantConfirmation, executeAssistantTool, getAssistantConfirmations, getAssistantToolCalls } from '../../api/client'
+import { previewAssistantTool, createAssistantConfirmation, resolveAssistantConfirmation, executeAssistantTool, getAssistantConfirmations, getAssistantToolCalls } from '@deployment/assistant-client'
 import type { AssistantToolCall, AssistantContext, AssistantToolPreview, AssistantToolExecution, AssistantConfirmation } from '../../types'
 
 
@@ -23,7 +24,7 @@ export function AssistantProposalCard({
   busy: boolean
   darkMode: boolean
   onRunReadOnly: (proposal: AssistantToolCall) => void
-  onResolved: (proposalId: number, outcome: 'executed' | 'rejected') => void
+  onResolved: (proposalId: number, outcome: 'executed' | 'rejected', draftPath?: string) => void
 }) {
   const a = useAssistant()
   const review = a.proposalReviews[proposal.id]
@@ -126,7 +127,8 @@ export function AssistantProposalCard({
       patch({ uncertain: false })
       setExecution(result)
       if (result.executed) {
-        onResolved(proposal.id, 'executed')
+        const draftPath = IS_EXPLORER && Array.isArray(result.result.links) ? result.result.links[0]?.path : undefined
+        onResolved(proposal.id, 'executed', typeof draftPath === 'string' ? draftPath : undefined)
       }
     } catch (err) {
       patch({ uncertain: executionRequested })

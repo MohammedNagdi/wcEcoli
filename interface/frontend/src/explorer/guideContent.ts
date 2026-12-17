@@ -139,7 +139,7 @@ export const GUIDE_ARTICLES: Record<GuideSection,GuideArticle> = {
       'For nutrient-rescue or environment-dependent hypotheses, inspect the published matched references and trajectories. A design’s name or intended comparison does not guarantee rescue, growth inhibition or any particular phenotype.',
     ]},
   ],links:[{to:'/results',label:'Browse published results'},{to:'/results/compare',label:'Compare published references'},{to:'/design',label:'Inspect published perturbation evidence'}]},
-  shortcuts:{intro:'These shortcuts are available in the explorer workspace. They do not open assistant features or execute designs.',blocks:[
+  shortcuts:{intro:'These shortcuts are available in the explorer workspace. Use Ctrl+J or Command+J to open the Assistant.',blocks:[
     {heading:'Keyboard and touch access',paragraphs:[
       'Use Tab and Shift+Tab to move between links and controls, and Enter to activate a focused link. Section links are bookmarkable. Expand experiment descriptions with Enter or Space on their summary.',
       'The ? shortcut applies outside text-entry fields in the workspace. Ctrl/Cmd+K opens command search; Escape closes the command palette. Ctrl/Cmd+B changes the desktop sidebar’s collapsed state. On a mobile guide page, use Navigate to open site links.',
