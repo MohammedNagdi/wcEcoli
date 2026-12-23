@@ -45,6 +45,7 @@ export function AssistantConversation({ openSettings }: { openSettings: () => vo
     setShowJump(!a.followLatestRef.current)
     return () => { a.scrollPositions.current[key] = el.scrollTop }
   }, [key, a.messageLoading])
+  const selected = a.status?.providers.explorer_models?.find(model => model.id === a.preferredModel)
   const messageIds = new Set(a.messages.map(m => m.id))
   const unattached = a.proposals.filter(p => p.message_id == null || !messageIds.has(p.message_id))
   function onScroll() {
@@ -57,12 +58,14 @@ export function AssistantConversation({ openSettings }: { openSettings: () => vo
   return <div className="assistant-chat">
     <div className="assistant-conversation-heading"><span className="assistant-eyebrow">Scientific workbench</span><h2>{a.activeConversation?.title ?? 'New chat'}</h2></div>
     <AssistantContextPanel />
-    {IS_EXPLORER && a.preferredModel && !a.selectionAvailable && !a.statusLoading && !a.statusError && !a.freeLimit ?
+    {IS_EXPLORER && a.preferredModel && (!a.selectionAvailable || a.selectionError) && !a.statusLoading && !a.statusError && !a.freeLimit ?
       <AssistantNotice tone="neutral">
-        This selection is unavailable.{' '}
+        {selected?.reason ?? a.selectionError ?? 'This selection is unavailable.'}{' '}
+        {selected?.reset_known && selected.retryAt && <>Try after <time dateTime={new Date(selected.retryAt).toISOString()}>{new Date(selected.retryAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time>.{' '}</>}
         <button className="assistant-text-button" disabled={a.sending} onClick={() => void a.selectConversationRuntime('opencode', '')}>Switch to Auto</button>
       </AssistantNotice> : IS_EXPLORER && a.freeLimit ? <AssistantNotice tone="neutral">
       <span>All available OpenCode models are rate-limited.{a.freeLimit.resetKnown && <> Try after <time dateTime={new Date(a.freeLimit.retryAt).toISOString()}>{new Date(a.freeLimit.retryAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })}</time>.</>} </span>
+      <button className="assistant-text-button" disabled={a.statusLoading} onClick={() => void a.refreshAssistantStatus()}>Refresh availability</button>
       {a.context.selected_job != null
         ? <button className="assistant-text-button" disabled={a.inspecting} onClick={() => void a.inspectCurrentResult()}>Inspect result</button>
         : <Link className="assistant-text-button" to="/results" onClick={a.closeAssistant}>Browse results</Link>}

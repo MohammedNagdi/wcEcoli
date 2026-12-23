@@ -263,10 +263,57 @@ def test_native_sessions_isolate_events_reuse_context_and_expire():
             assert await asyncio.gather(turn("a"), turn("b")) == [["answer-ses_0"], ["answer-ses_1"]]
             assert await turn("a") == ["answer-ses_0"]
             assert [p["transcript"] for p in prompts["ses_0"]] == [["history", "a"], ["a"]]
+            for key in prompts:
+                for binding in ("agent", "model"):
+                    assert requests.count(("POST", f"/api/session/{key}/{binding}")) == 1
             runtime.sessions["a"].touched -= 3600
             await runtime.reap()
             assert ("DELETE", "/api/session/ses_0") in requests
             assert list(runtime.sessions) == ["b"]
+
+    asyncio.run(scenario())
+
+
+def test_model_binding_cache_tracks_variant_changes_and_session_replacement():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from .opencode_runtime import OpenCodeRuntime, RuntimeUnavailable
+
+    async def scenario():
+        runtime = OpenCodeRuntime()
+        runtime.directory = SimpleNamespace(name="/tmp/isolated")
+        runtime.ids = {"a", "b"}
+        runtime.variants = {"a": ("medium",)}
+        sessions = iter(("ses_first", "ses_next"))
+        bindings = []
+
+        async def request(method, path, **kwargs):
+            if path == "/api/session":
+                response = Mock()
+                response.json.return_value = {"data": {"id": next(sessions)}}
+                return response
+            if path.endswith("/model"):
+                ref = kwargs["json"]["model"]
+                bindings.append((ref["id"], ref.get("variant")))
+                if len(bindings) == 2:
+                    raise RuntimeUnavailable
+
+        runtime.request = AsyncMock(side_effect=request)
+        default = Model("a", "A")
+        medium = Model("a", "A", ("medium",), "medium")
+        await runtime.bind("chat", default)
+        with pytest.raises(RuntimeUnavailable):
+            await runtime.bind("chat", medium)
+        for model in (medium, medium, default, Model("b", "B")):
+            await runtime.bind("chat", model)
+        with pytest.raises(ModelUnavailable):
+            await runtime.bind("chat", Model("b", "B", variant="medium"))
+        await runtime.discard("chat")
+        await runtime.bind("chat", Model("b", "B"))
+        assert bindings == [("a", None), ("a", "medium"), ("a", "medium"),
+                            ("a", None), ("b", None), ("b", None)]
+        assert [call.args[1] for call in runtime.request.await_args_list if call.args[1].endswith("/agent")] == [
+            "/api/session/ses_first/agent", "/api/session/ses_next/agent"]
 
     asyncio.run(scenario())
 
@@ -529,6 +576,7 @@ def test_native_explorer_lookups_deduplicate_and_require_draft_confirmation():
 @pytest.mark.parametrize("native_first, prompt_budget", [
     pytest.param(False, 1, id="direct-explorer-lookup"),
     pytest.param(True, 2, id="opencode-tool-rejection-and-recovery"),
+    pytest.param("limit", 1, id="upstream-limit-during-native-input"),
 ])
 def test_chat_tool_scenarios(native_first, prompt_budget):
     """Drive the public chat route with a scripted OpenCode service. No inference or network."""
@@ -555,6 +603,9 @@ def test_chat_tool_scenarios(native_first, prompt_budget):
 
             if native_first and len(prompts) == 1:
                 yield event("session.tool.input.started", id="call_1", name="execute")
+                if native_first == "limit":
+                    yield event("session.step.failed", error={"type": "provider.rate-limit", "status": 429})
+                    return
                 yield event("session.tool.called", id="call_1", input={})
                 yield event("permission.asked", id="req_1", action="shell")
                 raise AssertionError("The blocked session should have been interrupted")
@@ -607,6 +658,14 @@ def test_chat_tool_scenarios(native_first, prompt_budget):
 
     assert response.status_code == 200
     events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    if native_first == "limit":
+        assert events[-1]["code"] == "model_unavailable"
+        assert assistant.cooldowns["free"].category == "provider.rate-limit"
+        assert len(prompts) == 1
+        genes.assert_not_called()
+        assert cleanup == [("POST", "/api/session/ses_1/interrupt", None),
+                           ("DELETE", "/api/session/ses_1", None)]
+        return
     assert [e["type"] for e in events] == (["reset"] if native_first else []) + ["status", "delta", "model", "done"]
     assert events[-4]["tool"] == "gene_catalog"
     assert events[-1]["content"] == "123 genes"
@@ -619,3 +678,166 @@ def test_chat_tool_scenarios(native_first, prompt_budget):
         ("POST", "/api/session/ses_1/interrupt", None),
         ("DELETE", "/api/session/ses_1", None),
     ] if native_first else [])
+
+
+@pytest.mark.parametrize("details,category", [
+    ({"type": "provider.free-limit", "status": 429}, "provider.free-limit"),
+    ({"type": "provider.rate-limit", "status": 429}, "provider.rate-limit"),
+    ({"status": 429}, "http_429"),
+    ({"status": 403}, "authentication"),
+    ({"status": 422}, "configuration"),
+    ({"status": 503}, "provider"),
+])
+def test_sanitized_failure_and_cached_rejection(details, category, caplog):
+    calls = []
+
+    async def generate(model, prompt):
+        calls.append(model.id)
+        if model.id == "a":
+            raise upstream_failure(dict(details, retryAfterMs=90000, response="private-body"))
+        yield "OK"
+
+    async def scenario():
+        assistant = ExplorerAssistant({}, catalog=lambda: (Model("a", "A", ("low",)), Model("b", "B")),
+                                      generate=generate)
+        request = ChatRequest(model_id="a", variant="low", context={},
+                              messages=[dict(role="user", content="private-prompt")])
+        for _ in range(2):
+            result = [json.loads(item[6:]) async for item in assistant.stream(request)]
+            assert result[-1]["code"] == "model_unavailable"
+            assert "private-" not in str(result)
+        limited = details["status"] == 429
+        assert calls == (["a"] if limited else ["a", "a"])
+        assert ("stage=cooldown" in caplog.text) == limited
+        assert f"variant=low category={category} status={details['status']} retry_seconds=90" in caplog.text
+        assert "private-" not in caplog.text
+        status = await assistant.status()
+        assert status["ready"] and "code" not in status
+        assert status["models"][0]["available"] is not limited
+        assert status["models"][1]["available"]
+
+    asyncio.run(scenario())
+
+
+def test_invalid_variant_reply_does_not_block_other_visitors():
+    async def generate(model, prompt):
+        if model.variant:
+            yield "TOOL invalid"
+        else:
+            yield "OK"
+
+    async def scenario():
+        assistant = ExplorerAssistant({}, catalog=lambda: (Model("a", "A", ("low",)),), generate=generate)
+
+        async def visit(variant):
+            request = ChatRequest(model_id="a", variant=variant, context={},
+                                  messages=[dict(role="user", content="Hello")])
+            return [json.loads(item[6:]) async for item in assistant.stream(request)]
+
+        bad, good = await asyncio.gather(visit("low"), visit(None))
+        assert bad[-1]["code"] == "model_unavailable"
+        assert good[-1]["content"] == "OK"
+        assert not assistant.cooldowns
+
+    asyncio.run(scenario())
+
+
+def test_auto_rotates_only_ready_models_and_preserves_limits_across_catalog_outage(monkeypatch):
+    clock = [100.]
+    monkeypatch.setattr("hf_export.explorer_assistant.monotonic", lambda: clock[0])
+    calls = []
+    models = tuple(Model(key, key) for key in "abc")
+
+    async def generate(model, prompt):
+        calls.append(model.id)
+        if model.id == "a":
+            raise upstream_failure({"type": "provider.free-limit", "retryAfterMs": 3600000})
+        yield "OK"
+
+    async def scenario():
+        assistant = ExplorerAssistant({}, catalog=lambda: models, generate=generate)
+        request = ChatRequest(model_id="a", context={}, messages=[dict(role="user", content="Hi")])
+        assert [item async for item in assistant.stream(request)]
+        clock[0] += 901
+        assistant.catalog = lambda: ()
+        assert not (await assistant.status())["ready"]
+        clock[0] += 31
+        assistant.catalog = lambda: models
+        assert not (await assistant.status())["models"][0]["available"]
+        for _ in range(4):
+            await chat_events(assistant)
+        assert calls == ["a", "b", "c", "b", "c"]
+
+    asyncio.run(scenario())
+
+
+def test_auto_prefers_recent_success_for_fallback_and_preserves_the_winner(monkeypatch):
+    clock = [100.]
+    monkeypatch.setattr("hf_export.explorer_assistant.monotonic", lambda: clock[0])
+    calls = []
+
+    async def generate(model, prompt):
+        calls.append(model.id)
+        if model.id == "a":
+            raise ModelUnavailable
+        yield "OK"
+
+    async def scenario():
+        models = tuple(Model(key, key) for key in "abc")
+        assistant = ExplorerAssistant({}, catalog=lambda: models, generate=generate)
+        request = ChatRequest(model_id="c", context={}, messages=[dict(role="user", content="Hi")])
+        assert [item async for item in assistant.stream(request)]
+        events = await chat_events(assistant)
+        assert calls == ["c", "a", "c"]
+        await chat_events(assistant, events[-2]["chat"])
+        assert calls[-1] == "c"
+        clock[0] += 601
+        assert [m.id for m in assistant.auto_candidates(models, "a", [])] == ["a", "b", "c"]
+
+    asyncio.run(scenario())
+
+
+def test_auto_retry_prioritizes_untried_models_without_changing_manual_selection():
+    calls = []
+
+    async def generate(model, prompt):
+        calls.append(model.id)
+        if model.id != "d":
+            raise ModelUnavailable
+        yield "OK"
+
+    async def scenario():
+        models = tuple(Model(key, key) for key in "abcd")
+        assistant = ExplorerAssistant({}, catalog=lambda: models, generate=generate)
+        error = (await chat_events(assistant))[-1]
+        assert error["code"] == "fallback_exhausted" and error["tried_models"] == ["a", "b", "c"]
+        request = ChatRequest(recent_failures=error["tried_models"], context={},
+                              messages=[dict(role="user", content="Hi")])
+        assert [line async for line in assistant.stream(request)]
+        assert calls == ["a", "b", "c", "d"]
+        request.model_id = "a"
+        assert [line async for line in assistant.stream(request)]
+        assert calls[-1] == "a"
+        assert not assistant.cooldowns
+
+    asyncio.run(scenario())
+
+
+def test_native_recovery_counts_toward_attempt_cap():
+    from .opencode_runtime import NativeToolBlocked
+    calls = []
+
+    async def generate(model, prompt):
+        calls.append(model.id)
+        if model:
+            raise NativeToolBlocked
+        yield ""
+
+    async def scenario():
+        models = tuple(Model(key, key) for key in "abcd")
+        assistant = ExplorerAssistant({}, catalog=lambda: models, generate=generate)
+        error = (await chat_events(assistant))[-1]
+        assert calls == ["a", "a", "b"]
+        assert error["code"] == "fallback_exhausted" and error["tried_models"] == ["a", "b"]
+
+    asyncio.run(scenario())
