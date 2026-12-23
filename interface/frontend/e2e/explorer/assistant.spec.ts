@@ -219,3 +219,130 @@ test('Explorer context describes the source page without assuming edits or showi
   await page.getByTestId('assistant-dock-toggle').click()
   await expect(panel.locator('summary').first()).toContainText('Explorer guide')
 })
+
+test('a request-specific error stays visible without disabling the pinned model', async ({ page }) => {
+  let sent = 0
+  await page.route('**/api/assistant/status', route => route.fulfill({ json: {
+    ready: true, provider: 'OpenCode', models: [{ id: 'a', name: 'First Free', available: true, variants: [] }],
+  } }))
+  const message = 'The model returned an incomplete or invalid answer.'
+  await page.route('**/api/assistant/chat', route => {
+    sent++
+    return route.fulfill({ contentType: 'text/event-stream',
+      body: 'data: ' + JSON.stringify({ type: 'error', code: 'model_unavailable', message }) + '\n\n' })
+  })
+  await page.goto('/assistant')
+  const picker = page.getByRole('combobox', { name: 'Free model' })
+  await picker.selectOption('a')
+  const input = page.getByTestId('assistant-input')
+  await input.fill('Keep my draft')
+  await page.getByTestId('assistant-send').click()
+  await expect(page.getByText(message, { exact: false })).toBeVisible()
+  await expect(page.getByTestId('assistant-send')).toBeEnabled()
+  await expect(picker).toHaveValue('a')
+  await page.getByRole('button', { name: 'Switch to Auto' }).click()
+  await expect(picker).toHaveValue('')
+  await expect(input).toHaveValue('Keep my draft')
+  await expect(page.getByText(message, { exact: false })).toHaveCount(0)
+  expect(sent).toBe(1)
+})
+
+test('a pinned model cooldown expires without resending or changing the selection', async ({ page }) => {
+  await page.clock.install()
+  let paused = false
+  let sent = 0
+  const reason = 'OpenCode is rate-limiting this model.'
+  await page.route('**/api/assistant/status', route => route.fulfill({ json: {
+    ready: true, provider: 'OpenCode', models: [
+      { id: 'a', name: 'First', variants: [], available: !paused,
+        ...(paused ? { reason, reset_known: true, retry_after_seconds: 60 } : {}) },
+      { id: 'b', name: 'Second', variants: [], available: true },
+    ],
+  } }))
+  await page.route('**/api/assistant/chat', route => {
+    sent++
+    paused = true
+    return route.fulfill({ contentType: 'text/event-stream',
+      body: 'data: ' + JSON.stringify({ type: 'error', code: 'model_unavailable', message: reason }) + '\n\n' })
+  })
+  await page.goto('/assistant')
+  const picker = page.getByRole('combobox', { name: 'Free model' })
+  const input = page.getByTestId('assistant-input')
+  const send = page.getByTestId('assistant-send')
+  await picker.selectOption('a')
+  await input.fill('Keep my draft')
+  await send.click()
+  await expect(page.locator('time')).toBeVisible()
+  await expect(send).toBeDisabled()
+  await expect(page.getByText(reason, { exact: false })).toBeVisible()
+  paused = false
+  await page.clock.fastForward(61_000)
+  await expect(send).toBeEnabled()
+  await expect(page.getByText(reason, { exact: false })).toHaveCount(0)
+  await expect(picker).toHaveValue('a')
+  await expect(input).toHaveValue('Keep my draft')
+  expect(sent).toBe(1)
+})
+
+test('Auto remembers failed choices until a successful reply, with no automatic resend', async ({ page }) => {
+  const requests: Record<string, unknown>[] = []
+  const models = ['a', 'b', 'c', 'd'].map(id => ({ id, name: id.toUpperCase(), available: true, variants: [] }))
+  await page.route('**/api/assistant/status', route => route.fulfill({ json: { ready: true, models } }))
+  await page.route('**/api/assistant/chat', route => {
+    requests.push(route.request().postDataJSON())
+    const events = requests.length === 1
+      ? [{ type: 'error', code: 'model_unavailable', message: 'Invalid answer.', tried_models: ['a'] }]
+      : requests.length === 2
+        ? [{ type: 'reset' }, { type: 'error', code: 'fallback_exhausted', message: 'Try another free model.', tried_models: ['b', 'c', 'd'] }]
+        : [{ type: 'model', model: 'A', model_id: 'a', chat: 'a'.repeat(32) }, { type: 'done', content: 'Recovered.' }]
+    return route.fulfill({ contentType: 'text/event-stream', body: events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('') })
+  })
+  await page.goto('/assistant')
+  await page.getByRole('combobox', { name: 'Free model' }).selectOption('a')
+  const input = page.getByTestId('assistant-input')
+  const send = page.getByTestId('assistant-send')
+  await input.fill('Keep my question')
+  await send.click()
+  await page.getByRole('button', { name: 'Switch to Auto' }).click()
+  await expect(input).toHaveValue('Keep my question')
+  expect(requests).toHaveLength(1)
+  await send.click()
+  await expect(page.getByText('Try another free model.')).toBeVisible()
+  await expect(page.getByText('Interrupted', { exact: true })).toHaveCount(0)
+  expect(requests[1].recent_failures).toEqual(['a'])
+  await expect(input).toHaveValue('Keep my question')
+  await send.click()
+  await expect(page.getByText('Recovered.')).toBeVisible()
+  expect(requests[2].recent_failures).toEqual(['b', 'c', 'd'])
+  await input.fill('Follow-up')
+  await send.click()
+  await expect(page.getByText('Recovered.')).toHaveCount(2)
+  expect(requests[3]).not.toHaveProperty('recent_failures')
+  expect(requests).toHaveLength(4)
+})
+
+test('refreshing a paused roster only checks status and lists eligible models first', async ({ page }) => {
+  let allPaused = true
+  let sent = 0
+  await page.route('**/api/assistant/status', route => route.fulfill({ json: {
+    ready: !allPaused, provider: 'OpenCode',
+    ...(allPaused ? { code: 'free_limit', reset_known: true, retry_after_seconds: 120 } : {}),
+    models: [
+      { id: 'a', name: 'First', variants: [], available: false, reset_known: true, retry_after_seconds: 240 },
+      { id: 'b', name: 'Second', variants: [], available: !allPaused },
+    ],
+  } }))
+  await page.route('**/api/assistant/chat', route => { sent++; return route.abort() })
+  await page.goto('/assistant')
+  const input = page.getByTestId('assistant-input')
+  await input.fill('Keep this draft')
+  await expect(page.getByTestId('assistant-send')).toBeDisabled()
+  allPaused = false
+  await page.getByRole('button', { name: 'Refresh availability' }).click()
+  await expect(page.getByTestId('assistant-send')).toBeEnabled()
+  const options = page.getByRole('combobox', { name: 'Free model' }).locator('option')
+  await expect(options.nth(1)).toHaveAttribute('value', 'b')
+  await expect(options.nth(2)).toBeDisabled()
+  await expect(input).toHaveValue('Keep this draft')
+  expect(sent).toBe(0)
+})

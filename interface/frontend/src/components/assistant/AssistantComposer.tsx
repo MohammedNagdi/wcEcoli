@@ -35,7 +35,8 @@ export function AssistantComposer() {
 
 function ExplorerModelControls() {
   const a = useAssistant()
-  const models = a.status?.providers.explorer_models ?? []
+  const models = [...(a.status?.providers.explorer_models ?? [])].sort((left, right) =>
+    Number(right.available) - Number(left.available) || (left.retryAt ?? Infinity) - (right.retryAt ?? Infinity))
   const selected = models.find(model => model.id === a.preferredModel)
   const disabled = a.sending || a.runtimeChanging
   const choose = (model: string, variant = '') => void a.selectConversationRuntime('opencode', model, variant)

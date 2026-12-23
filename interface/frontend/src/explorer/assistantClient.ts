@@ -23,6 +23,7 @@ type StoredMessage = AssistantMessage & { tool_results?: AssistantToolResultEntr
 type Chat = {
   conversation: AssistantConversation
   token?: string
+  recentFailures?: string[]
   memoryCutoff?: number
   messages: StoredMessage[]
   calls: AssistantToolCall[]
@@ -55,7 +56,7 @@ function chatById(id: number) {
 function unavailable(): never { throw new Error('This action is unavailable in the public Explorer.') }
 
 export async function getPlatformStatus(): Promise<PlatformStatus> {
-  const data = await fetchJSON<{ ready: boolean; code?: string; models?: (ExplorerModel & { retry_after_seconds?: number })[] } & Partial<AssistantFreeLimit>>('/assistant/status')
+  const data = await fetchJSON<{ ready: boolean; code?: string; models?: (ExplorerModel & { retry_after_seconds?: number })[] } & Partial<AssistantFreeLimit>>('/assistant/status', { cache: 'no-store' })
   const { ready } = data
   const freeLimit = data.code === 'free_limit' && typeof data.retry_after_seconds === 'number'
     ? { retry_after_seconds: data.retry_after_seconds, reset_known: Boolean(data.reset_known) }
@@ -157,6 +158,7 @@ export async function streamAssistantMessage(
     method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ chat: chat.token, context,
       model_id: chat.conversation.preferred_model || undefined,
+      recent_failures: chat.conversation.preferred_model ? undefined : chat.recentFailures,
       variant: chat.conversation.thinking_variant || undefined,
       messages: [...history, { role: 'user', content: data.content }] }),
   })
@@ -166,7 +168,15 @@ export async function streamAssistantMessage(
     created_at: now(), provider_id: role === 'user' ? '' : PROVIDER,
     model: role === 'user' ? '' : chat.conversation.model,
   })
-  await consumeAssistantStream(response, handlers, event => {
+  await consumeAssistantStream(response, {
+    ...handlers,
+    onError(message, details) {
+      // Only influence the next Auto ordering. Never retry a manual send here.
+      const tried = details?.tried_models
+      chat.recentFailures = Array.isArray(tried) && tried.length ? tried : undefined
+      handlers.onError?.(message, details)
+    },
+  }, event => {
     if (event.type === 'model' && typeof event.model === 'string' && typeof event.chat === 'string') {
       chat.token = event.chat
       chat.conversation = {
@@ -179,6 +189,7 @@ export async function streamAssistantMessage(
     } else if (event.type === 'reset') {
       handlers.onReset?.()
     } else if (event.type === 'done' && typeof event.content === 'string') {
+      delete chat.recentFailures
       const user = message('user', data.content)
       const assistant = message('assistant', event.content)
       assistant.tool_results = Array.isArray(event.tool_results) ? event.tool_results : []

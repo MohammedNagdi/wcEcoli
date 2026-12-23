@@ -23,7 +23,8 @@ from .opencode_runtime import ModelUnavailable, NativeToolBlocked, OpenCodeRunti
 CATALOG_URL = "https://opencode.ai/zen/v1/models"
 UNAVAILABLE = "OpenCode is unavailable right now."
 FREE_LIMIT = "All available OpenCode models are rate-limited."
-MAX_MODELS_PER_TURN = 3
+MAX_ATTEMPTS_PER_TURN = 3
+RECENT_SUCCESS_SECONDS = 600
 LOG = logging.getLogger(__name__)
 ROSTER_TTL = 900
 TURN_LIMIT = 90
@@ -72,6 +73,25 @@ class ModelCooldown:
     until: float
     rate_limited: bool
     retry_known: bool
+    category: str
+
+
+def failure_message(category):
+    return {
+        "provider.free-limit": "OpenCode reported a free usage limit for this model.",
+        "provider.rate-limit": "OpenCode is rate-limiting this model.",
+        "http_429": "OpenCode received too many requests. Try again later.",
+        "configuration": "OpenCode rejected the model configuration. Try another model or thinking level.",
+        "authentication": "OpenCode authentication failed.",
+        "connection": "Couldn’t connect to OpenCode.",
+        "invalid_response": "The model returned an incomplete or invalid answer.",
+    }.get(category, "The model couldn’t complete this request.")
+
+
+def log_failure(model, stage, failure, lookup):
+    LOG.warning("OpenCode stage=%s model=%s variant=%s category=%s status=%s retry_seconds=%s lookup=%s",
+                stage, model.id, model.variant or "default", failure.category,
+                failure.status, failure.retry_seconds, lookup)
 
 
 class Message(BaseModel):
@@ -96,6 +116,8 @@ class ChatRequest(BaseModel):
     model_id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9._-]{0,99}$")
     variant: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._-]{1,64}$")
     chat: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{32}$")
+    # An ordering hint only. Candidates always come from the verified roster.
+    recent_failures: list[str] = Field(default_factory=list, max_length=MAX_ATTEMPTS_PER_TURN)
     context: PageContext
     messages: list[Message] = Field(min_length=1, max_length=24)
 
@@ -120,6 +142,7 @@ class ExplorerAssistant:
         self.active = 0
         self.cooldowns: dict[str, ModelCooldown] = {}
         self.recent_requests = []
+        self.last_success: dict[str, float] = {}
 
     async def roster(self):
         async with self.refresh_lock:
@@ -137,7 +160,11 @@ class ExplorerAssistant:
                     self.models = ()
                     LOG.warning("OpenCode model catalog unavailable")
                 self.refresh_at = monotonic() + (ROSTER_TTL if self.models else 30)
-                self.cooldowns = {m.id: self.cooldowns[m.id] for m in self.models if m.id in self.cooldowns}
+                # A transient catalog outage must not erase provider retry delays.
+                now = monotonic()
+                self.cooldowns = {key: value for key, value in self.cooldowns.items() if value.until > now}
+                self.last_success = {key: at for key, at in self.last_success.items()
+                                     if now - at < RECENT_SUCCESS_SECONDS}
         if self.runtime:
             return tuple(replace(m, variants=self.runtime.variants.get(m.id, ()))
                          for m in self.models if m.id in self.runtime.ids)
@@ -170,7 +197,8 @@ class ExplorerAssistant:
             option = dict(id=model.id, name=model.name, variants=list(model.variants), available=not cooldown)
             if cooldown:
                 option.update(retry_after_seconds=math.ceil(cooldown.until - now),
-                              reset_known=cooldown.retry_known, rate_limited=cooldown.rate_limited)
+                              reset_known=cooldown.retry_known, rate_limited=cooldown.rate_limited,
+                              reason=failure_message(cooldown.category))
             options.append(option)
         return {"ready": len(models) > len(paused), "provider": "OpenCode",
                 "models": options, **self.limit_status(models, now)}
@@ -232,9 +260,29 @@ class ExplorerAssistant:
             if self.runtime:
                 self.runtime.busy.discard(chat)
 
+    def auto_candidates(self, models, previous, recent_failures):
+        now = monotonic()
+        paused = self.active_cooldowns(models, now)
+        ready = [m for m in models if m.id not in paused]
+        if not ready:
+            return []
+        # Rotate over eligible choices only. Prefer an untried model after a
+        # failed turn, even when the previous successful model is still pinned.
+        start = self.next_model % len(ready)
+        ordered = ready[start:] + ready[:start]
+        ordered.sort(key=lambda m: (m.id in recent_failures, m.id != previous))
+        first = ordered.pop(0)
+        if first.id != previous:
+            self.next_model = ready.index(first) + 1
+
+        # Only rank fallbacks by observed completions. No background probes.
+        def priority(model):
+            at = self.last_success.get(model.id)
+            return (model.id in recent_failures, at is None or now - at >= RECENT_SUCCESS_SECONDS)
+
+        return [first, *sorted(ordered, key=priority)]
+
     async def respond(self, data, models, chat):
-        previous = self.chats.get(chat)
-        first = self.next_model % len(models)
         if data.model_id:
             chosen = next((m for m in models if m.id == data.model_id), None)
             if not chosen or (data.variant and data.variant not in chosen.variants):
@@ -245,40 +293,39 @@ class ExplorerAssistant:
             yield event("error", code="invalid_selection", message="Select a model before choosing a thinking level.")
             return
         else:
-            if previous is None:
-                self.next_model += 1
-            ordered = models[first:] + models[:first]
-            eligible = sorted(ordered, key=lambda m: m.id != previous)
+            eligible = self.auto_candidates(models, self.chats.get(chat), data.recent_failures)
         context = data.context.model_dump(exclude_none=True)
         transcript = [message.model_dump() for message in data.messages]
         state = {"context": context, "transcript": transcript, "tool_results": []}
         cache = {}
         attempts = 0
+        tried = []
         blocked = False
+        failure = None
         for candidate in eligible:
             cooldown = self.cooldowns.get(candidate.id)
-            if cooldown and cooldown.until > monotonic():
+            now = monotonic()
+            if cooldown and cooldown.until > now:
+                if data.model_id:
+                    remaining = math.ceil(cooldown.until - now) if cooldown.retry_known else None
+                    failure = ModelUnavailable(cooldown.category, retry_seconds=remaining)
+                    log_failure(candidate, "cooldown", failure, False)
                 continue
-            if attempts >= MAX_MODELS_PER_TURN and blocked:
-                break
-            if attempts >= MAX_MODELS_PER_TURN:
-                yield event("error", message="Try again to check another free OpenCode model.")
+            if attempts >= MAX_ATTEMPTS_PER_TURN:
+                yield event("error", code="fallback_exhausted", tried_models=tried,
+                            message="Try again to check another free OpenCode model.")
                 return
-            attempts += 1
-            self.chats[chat] = candidate.id
-            self.chats.move_to_end(chat)
-            if len(self.chats) > 4096:
-                self.chats.popitem(last=False)
-            model_event = event("model", model=candidate.name, model_id=candidate.id,
-                                variant=candidate.variant, chat=chat)
+            tried.append(candidate.id)
             try:
-                for retry in range(2):
+                for _ in range(min(2, MAX_ATTEMPTS_PER_TURN - attempts)):
+                    attempts += 1
                     try:
-                        async with aclosing(self.answer(chat, candidate, state, cache, model_event)) as answer:
+                        async with aclosing(self.answer(chat, candidate, state, cache)) as answer:
                             async for item in answer:
                                 yield item
                         return
                     except NativeToolBlocked:
+                        log_failure(candidate, "permission", ModelUnavailable("native_blocked"), bool(cache))
                         yield event("reset")
                         blocked = True
                         state["guidance"] = (
@@ -286,29 +333,45 @@ class ExplorerAssistant:
                             "Explorer functions. Use gene_catalog for counts and platform_guide for navigation. "
                             "If the requested action cannot be performed here, explain that briefly."
                         )
-                        if retry:
-                            break
+
             except (OSError, ModelUnavailable) as exc:
                 if self.runtime:
                     await self.runtime.discard(chat)
-                failure = exc if isinstance(exc, ModelUnavailable) else ModelUnavailable()
-                delay = failure.retry_seconds or (60 if failure.rate_limited else 30)
-                self.cooldowns[candidate.id] = ModelCooldown(
-                    until=monotonic() + delay, rate_limited=failure.rate_limited,
-                    retry_known=failure.retry_seconds is not None,
-                )
+                failure = exc if isinstance(exc, ModelUnavailable) else ModelUnavailable("connection")
+                log_failure(candidate, "generation", failure, bool(cache))
+                # A bad answer, tool call or variant must not pause other visitors.
+                if failure.rate_limited:
+                    self.last_success.pop(candidate.id, None)
+                    until = monotonic() + (failure.retry_seconds or 60)
+                    existing = self.cooldowns.get(candidate.id)
+                    if not existing or existing.until < until:
+                        self.cooldowns[candidate.id] = ModelCooldown(
+                            until=until, rate_limited=True, category=failure.category,
+                            retry_known=failure.retry_seconds is not None,
+                        )
                 yield event("reset")
-        if blocked:
-            yield event("error", code="lookup_failed",
+        if data.model_id and failure:
+            yield event("error", code="model_unavailable", tried_models=tried, message=failure_message(failure.category))
+        elif blocked:
+            yield event("error", code="lookup_failed", tried_models=tried,
                         message="The model couldn’t complete this lookup. Try another free model or rephrase your question.")
-        elif data.model_id:
-            yield event("error", code="model_unavailable", message="Selected model unavailable.")
         elif limit := self.limit_status(models, monotonic()):
             yield event("error", message=FREE_LIMIT, **limit)
+        elif failure and not failure.rate_limited:
+            yield event("error", tried_models=tried, message=failure_message(failure.category))
         else:
             yield event("error", message=UNAVAILABLE)
 
-    async def answer(self, chat, model, state, cache, model_event):
+    def completed_model(self, chat, model):
+        # Failed attempts must not become the preferred model for follow-ups.
+        self.chats[chat] = model.id
+        self.chats.move_to_end(chat)
+        if len(self.chats) > 4096:
+            self.chats.popitem(last=False)
+        self.last_success[model.id] = monotonic()
+        return event("model", model=model.name, model_id=model.id, variant=model.variant, chat=chat)
+
+    async def answer(self, chat, model, state, cache):
         lock = asyncio.Lock()
 
         async def lookup(name, args):
@@ -349,7 +412,7 @@ class ExplorerAssistant:
             answer = answer.strip()
             proposal = next((r["proposal"] for r in cache.values() if r.get("proposal")), None)
             if not proposal and sent:
-                yield model_event
+                yield self.completed_model(chat, model)
                 yield event("done", content=answer, tool_results=state["tool_results"])
                 return
             if not proposal:
@@ -366,12 +429,12 @@ class ExplorerAssistant:
                 yield event("status", tool=name)
                 proposal = (await lookup(name, args)).get("proposal")
             if proposal:
-                yield model_event
+                yield self.completed_model(chat, model)
                 yield event("done", content="I prepared a browser draft for your review.",
                             tool_results=[item for item in state["tool_results"] if not item["result"].get("proposal")],
                             proposal=proposal)
                 return
-        yield model_event
+        yield event("model", model=model.name, model_id=model.id, variant=model.variant, chat=chat)
         yield event("done", content="I reached the limit for published data lookups in this reply.",
                     tool_results=state["tool_results"])
 

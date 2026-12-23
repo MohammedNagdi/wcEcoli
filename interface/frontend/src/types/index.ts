@@ -865,6 +865,7 @@ export interface ExplorerModel {
   retryAt?: number
   reset_known?: boolean
   rate_limited?: boolean
+  reason?: string
 }
 
 export interface AssistantFreeLimit {

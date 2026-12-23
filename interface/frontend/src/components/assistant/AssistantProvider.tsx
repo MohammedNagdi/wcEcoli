@@ -132,6 +132,7 @@ export interface AssistantContextValue {
   statusLoading: boolean
   statusError: string | null
   refreshAssistantStatus: () => Promise<void>
+  selectionError: string | null
   freeLimit: { retryAt: number; resetKnown: boolean } | null
   runtimeReady: boolean
   runtimeLabel: string
@@ -247,6 +248,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const [providerModelOptions, setProviderModelOptions] = useState<AssistantProviderModelOption[]>([])
   const [statusLoading, setStatusLoading] = useState(false)
   const [statusError, setStatusError] = useState<string | null>(null)
+  const [selectionError, setSelectionError] = useState<string | null>(null)
   const [freeLimit, setFreeLimit] = useState<AssistantContextValue['freeLimit']>(null)
 
   async function refreshAssistantStatus() {
@@ -375,7 +377,22 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const preferredModel = activeConversation ? activeConversation.preferred_model ?? '' : draftModel
   const thinkingVariant = activeConversation ? activeConversation.thinking_variant ?? '' : draftVariant
   const models = status?.providers.explorer_models
+  useEffect(() => {
+    setSelectionError(null)
+  }, [activeConversation?.id, preferredModel, thinkingVariant])
+  useEffect(() => {
+    if (!IS_EXPLORER || !showAssistant) return
+    const refresh = () => {
+      if (document.visibilityState === 'visible' && !sendingRef.current) void refreshAssistantStatus()
+    }
+    document.addEventListener('visibilitychange', refresh)
+    return () => document.removeEventListener('visibilitychange', refresh)
+  }, [showAssistant])
   const chosen = models?.find(model => model.id === preferredModel)
+  // Once status owns the cooldown notice, don't keep it after the timer expires.
+  useEffect(() => {
+    if (chosen?.available === false) setSelectionError(null)
+  }, [chosen])
   const manualReady = !preferredModel || (chosen?.available && (!thinkingVariant || chosen.variants.includes(thinkingVariant)))
   useEffect(() => {
     if (!IS_EXPLORER || !showAssistant || freeLimit || !models?.length) return
@@ -718,6 +735,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     setSending(true)
     setTurnState('waiting')
     setInterruptedTurn(null)
+    setSelectionError(null)
     setError(null)
     setCompactionNotice(false)
     streamingRef.current = ''
@@ -760,6 +778,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
       if (controller.signal.aborted) throw new DOMException('Response stopped', 'AbortError')
       try {
         setStreamingText('')
+        let resetDuringTurn = false
         await streamAssistantMessage(conversation.id, { content, context }, {
           onEvent: () => { receivedEvent = true },
           onModel: model => {
@@ -767,6 +786,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
             setConversations(current => current.map(item => item.id === conversation.id ? { ...item, model } : item))
           },
           onReset: () => {
+            resetDuringTurn = true
             cancelDisplayFrame()
             streamingRef.current = ''
             thinkingRef.current = []
@@ -800,19 +820,26 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
           },
           onDone: exchange => {
             applyExchange(exchange)
+            if (IS_EXPLORER && resetDuringTurn) void refreshAssistantStatus()
             setCompactionNotice(Boolean(exchange.compacted))
             const id = exchange.assistant_message.id
             if (thinkingRef.current.length) setMessageThinking(current => ({ ...current, [id]: thinkingRef.current }))
             if (exchange.tool_results?.length) setMessageToolResults(current => ({ ...current, [id]: exchange.tool_results! }))
           },
           onError: (message, details) => {
-            if (IS_EXPLORER && (details?.code === 'model_unavailable' || details?.code === 'invalid_selection')) {
+            if (IS_EXPLORER && (details?.code === 'model_unavailable' || details?.code === 'invalid_selection' || (preferredModel && details?.code === 'lookup_failed'))) {
+              setSelectionError(message)
               void refreshAssistantStatus()
               throw new DOMException(message, 'ExplorerSelectionError')
             }
             if (IS_EXPLORER && details?.code === 'free_limit' && typeof details.retry_after_seconds === 'number') {
               setFreeLimit({ retryAt: Date.now() + details.retry_after_seconds * 1000, resetKnown: details.reset_known === true })
               throw new DOMException(message, 'OpenCodeFreeLimit')
+            }
+            if (IS_EXPLORER && resetDuringTurn) void refreshAssistantStatus()
+            if (IS_EXPLORER && details?.code === 'fallback_exhausted') {
+              setError(message)
+              throw new DOMException(message, 'ExplorerSelectionError')
             }
             throw new Error(message)
           },
@@ -944,6 +971,7 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     statusLoading,
     statusError,
     refreshAssistantStatus,
+    selectionError,
     freeLimit,
     runtimeReady,
     runtimeLabel: selectedProviderId

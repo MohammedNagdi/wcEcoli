@@ -44,28 +44,31 @@ class NativeToolBlocked(RuntimeUnavailable):
 
 
 class ModelUnavailable(Exception):
-    def __init__(self, *, rate_limited=False, retry_seconds=None):
+    def __init__(self, category="invalid_response", *, status=None, retry_seconds=None):
         super().__init__()
-        self.rate_limited = rate_limited
+        self.category = category
+        self.status = status
+        self.rate_limited = category in ("provider.free-limit", "provider.rate-limit", "http_429")
         self.retry_seconds = retry_seconds
 
 
 def upstream_failure(details):
-    """Use the CLI's structured error and discard the provider's response body."""
+    """Retain only allowlisted signals. Provider messages can contain user data."""
     if not isinstance(details, dict):
-        return ModelUnavailable()
+        return ModelUnavailable("provider")
     delay = details.get("retryAfterMs")
     retry_seconds = math.ceil(min(delay, 86_400_000) / 1000) if type(delay) in (int, float) and delay > 0 else None
-    rate_limited = (
-        details.get("type") in {"provider.free-limit", "provider.rate-limit"}
-        or details.get("status") == 429
-    )
-    if not rate_limited:
-        status = details.get("status")
-        category = ("authentication" if status in (401, 403) else
-                    "configuration" if status in (400, 404, 422) else "provider")
-        LOG.warning("OpenCode %s failure", category)
-    return ModelUnavailable(rate_limited=rate_limited, retry_seconds=retry_seconds)
+    status = details.get("status")
+    if type(status) is not int or not 100 <= status <= 599:
+        status = None
+    category = details.get("type")
+    if status in (401, 403):
+        category = "authentication"
+    elif status in (400, 404, 422):
+        category = "configuration"
+    elif category not in ("provider.free-limit", "provider.rate-limit"):
+        category = "http_429" if status == 429 else "provider"
+    return ModelUnavailable(category, status=status, retry_seconds=retry_seconds)
 
 
 def cli_config():
@@ -82,6 +85,7 @@ def cli_config():
 class Session:
     path: str
     touched: float
+    bound_model: tuple[str, str | None] | None = None
 
 
 def free_ids(rows):
@@ -271,11 +275,11 @@ class OpenCodeRuntime:
 
     async def bind(self, chat, model):
         if model.id not in self.ids:
-            raise ModelUnavailable
+            raise ModelUnavailable("configuration")
         ref = {"providerID": "opencode", "id": model.id}
         if model.variant:
             if model.variant not in self.variants.get(model.id, ()):
-                raise ModelUnavailable
+                raise ModelUnavailable("configuration")
             ref["variant"] = model.variant
         session = self.sessions.get(chat)
         if not session:
@@ -294,8 +298,12 @@ class OpenCodeRuntime:
                 raise RuntimeUnavailable from exc
             session = self.sessions[chat] = Session("/api/session/" + key, monotonic())
             await self.request("POST", session.path + "/agent", json={"agent": "explorer"})
-        await self.request("POST", session.path + "/model",
-                           json={"model": ref})
+        # The agent is fixed at creation. Cache only acknowledged model bindings
+        # on this native session, including the transition back to default effort.
+        binding = (model.id, model.variant)
+        if session.bound_model != binding:
+            await self.request("POST", session.path + "/model", json={"model": ref})
+            session.bound_model = binding
         session.touched = monotonic()
         return session.path
 
@@ -308,17 +316,21 @@ class OpenCodeRuntime:
         native_pending = False
         approved = set()
         session_id = None
+        stage = "session"
         try:
             async with asyncio.timeout(55):
                 path = await self.bind(chat, model)
                 session_id = path.rsplit("/", 1)[-1]
                 if handler:
                     self.handlers[session_id] = handler
+                stage = "subscribe"
                 async with self.client.stream("GET", "/api/event", timeout=55,
                                               headers={"Accept": "text/event-stream"}) as stream:
                     stream.raise_for_status()
+                    stage = "prompt"
                     await self.request("POST", path + "/prompt",
                                        json={"text": json.dumps(prompt, ensure_ascii=False)})
+                    stage = "events"
                     async for line in stream.aiter_lines():
                         if not line.startswith("data:"):
                             continue
@@ -351,8 +363,7 @@ class OpenCodeRuntime:
                             native_pending = True
                             continue
                         if kind.startswith("session.tool.") or (native_pending and kind in (
-                                "session.text.delta", "session.execution.succeeded",
-                                "session.step.failed", "session.execution.failed")):
+                                "session.text.delta", "session.execution.succeeded")):
                             raise NativeToolBlocked
                         if kind == "session.text.delta":
                             if not isinstance(data.get("delta"), str):
@@ -360,7 +371,8 @@ class OpenCodeRuntime:
                             yield data["delta"]
                         elif kind in ("session.step.failed", "session.execution.failed"):
                             failure = upstream_failure(data.get("error"))
-                            LOG.info("OpenCode %s failed (rate limited: %s)", model.id, failure.rate_limited)
+                            if native_pending and failure.category == "provider" and failure.status is None:
+                                raise NativeToolBlocked
                             raise failure
                         elif kind == "session.execution.succeeded":
                             complete = True
@@ -368,7 +380,16 @@ class OpenCodeRuntime:
                         elif kind == "session.execution.interrupted":
                             raise RuntimeUnavailable
                     raise RuntimeUnavailable
-        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, TimeoutError) as exc:
+        except (RuntimeUnavailable, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, TimeoutError) as exc:
+            cause = exc.__cause__ or exc
+            status = cause.response.status_code if isinstance(cause, httpx.HTTPStatusError) else None
+            category = ("permission" if isinstance(exc, NativeToolBlocked) else
+                        "timeout" if isinstance(cause, (TimeoutError, httpx.TimeoutException)) else
+                        "connection" if isinstance(cause, httpx.TransportError) else "session")
+            LOG.warning("OpenCode stage=%s model=%s variant=%s category=%s status=%s",
+                        stage, model.id, model.variant or "default", category, status)
+            if isinstance(exc, RuntimeUnavailable):
+                raise
             raise RuntimeUnavailable from exc
         finally:
             if session_id and self.handlers.get(session_id) is handler:
